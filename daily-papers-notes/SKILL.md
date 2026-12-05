@@ -10,7 +10,9 @@ description: >-
 # Daily Papers Notes (Grok Bot)
 
 Consume only the note obligations in `RUN_DIR/run-manifest.json`. Never
-parse "must-read" out of the recommendation Markdown.
+parse "must-read" out of the recommendation Markdown. If review-finalize
+returned `no_recommendations` or there are no must-read obligations, skip
+this skill; do not write notes or invent a page.
 
 Run every command from `REPO_ROOT`.
 

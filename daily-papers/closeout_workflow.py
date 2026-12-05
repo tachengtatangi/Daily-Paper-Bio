@@ -18,7 +18,7 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_DIR))
 
-from review_workflow import render_review
+from review_workflow import fetch_window_report, has_recommendations, render_review
 from update_history import update_history
 from user_config import auto_refresh_indexes_enabled
 from workflow_state import (
@@ -110,14 +110,15 @@ def closeout_run(run_dir: str | Path, *, refresh_indexes: bool | None = None) ->
     job = json.loads(snapshots[job_id].decode("utf-8-sig"))
     decisions = json.loads(snapshots[decisions_id].decode("utf-8-sig"))
     audit = json.loads(snapshots[audit_id].decode("utf-8-sig"))
+    publish_external = bool(frozen_tx.get("publish_external", True)) and has_recommendations(decisions)
     rendered = render_review(job, decisions, note_paths, audit)
     digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
     staged = run_root / "publish" / f"review-final-{digest[:16]}.md"
     atomic_write_text(staged, rendered)
     generation = int(frozen_manifest.get("review_generation", 0))
     final_id = f"daily-review-final-g{generation}-{digest[:16]}"
-    target = Path(frozen_tx["target_path"]).resolve()
-    refresh = auto_refresh_indexes_enabled() if refresh_indexes is None else refresh_indexes
+    target = Path(frozen_tx["target_path"]).resolve() if publish_external and frozen_tx.get("target_path") else None
+    refresh = (auto_refresh_indexes_enabled() if refresh_indexes is None else refresh_indexes) and publish_external
     moc_results: list[dict[str, Any]] = []
     failure: Exception | None = None
     failure_stage = "publish"
@@ -144,7 +145,6 @@ def closeout_run(run_dir: str | Path, *, refresh_indexes: bool | None = None) ->
                 raise WorkflowStateError("closeout generation changed before commit")
             if not all(_verify_artifact_locked(current, parent_id) for parent_id in parent_ids):
                 raise WorkflowStateError("closeout parent lineage changed before commit")
-            _validate_publication_target_locked(current, manifest_path, target)
             final_record = _artifact_record_locked(
                 current,
                 manifest_path,
@@ -158,29 +158,34 @@ def closeout_run(run_dir: str | Path, *, refresh_indexes: bool | None = None) ->
             staged_bytes = staged.read_bytes()
             if sha256_bytes(staged_bytes) != digest:
                 raise WorkflowStateError("closeout staged review changed before commit")
-            with publication_lease(
-                target,
-                report_date=str(frozen_manifest["report_date"]),
-                created_at=str(frozen_manifest["created_at"]),
-                run_id=str(frozen_manifest["run_id"]),
-                phase="closeout",
-            ) as lease:
-                atomic_write_bytes(target, staged_bytes)
-                output_id = f"{final_id}-output"
-                output_record = _artifact_record_locked(
-                    current,
-                    manifest_path,
-                    output_id,
+            output_id = ""
+            if publish_external:
+                if target is None:
+                    raise WorkflowStateError("closeout requires a vault target when publishing")
+                _validate_publication_target_locked(current, manifest_path, target)
+                with publication_lease(
                     target,
-                    producer="closeout",
-                    parents=[final_id],
-                    allow_external=True,
-                    artifact_kind="published_review_final_mirror",
-                )
-                if output_record["sha256"] != digest or sha256_file(target) != digest:
-                    raise WorkflowStateError("closeout mirror changed while committing")
-                lease.commit(digest)
-            current["artifacts"][output_id] = output_record
+                    report_date=str(frozen_manifest["report_date"]),
+                    created_at=str(frozen_manifest["created_at"]),
+                    run_id=str(frozen_manifest["run_id"]),
+                    phase="closeout",
+                ) as lease:
+                    atomic_write_bytes(target, staged_bytes)
+                    output_id = f"{final_id}-output"
+                    output_record = _artifact_record_locked(
+                        current,
+                        manifest_path,
+                        output_id,
+                        target,
+                        producer="closeout",
+                        parents=[final_id],
+                        allow_external=True,
+                        artifact_kind="published_review_final_mirror",
+                    )
+                    if output_record["sha256"] != digest or sha256_file(target) != digest:
+                        raise WorkflowStateError("closeout mirror changed while committing")
+                    lease.commit(digest)
+                current["artifacts"][output_id] = output_record
             now = utc_now()
             current["stages"]["publish"].update(
                 {
@@ -188,8 +193,10 @@ def closeout_run(run_dir: str | Path, *, refresh_indexes: bool | None = None) ->
                     "error": "",
                     "updated_at": now,
                     "details": {
-                        "artifact_id": final_id, "output_artifact_id": output_id,
+                        "artifact_id": final_id,
+                        "output_artifact_id": output_id,
                         "closeout_attempt_id": attempt_id,
+                        "publish_external": publish_external,
                     },
                 }
             )
@@ -317,11 +324,14 @@ def closeout_run(run_dir: str | Path, *, refresh_indexes: bool | None = None) ->
             failure = exc
     if failure is not None:
         raise failure
+    report = fetch_window_report(frozen_manifest, job, frozen_tx.get("counts") or {})
     return {
         "status": status,
-        "output_path": str(target),
+        "published": publish_external,
+        "output_path": str(target) if publish_external and target is not None else None,
         "note_links": len(note_paths),
         "pending_notes": current_pending,
         "history_count": len(job.get("candidates", [])),
         "indexes": moc_results,
+        **report,
     }

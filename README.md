@@ -2,10 +2,12 @@
 
 # Daily Paper Bio for Grok Bot
 
-A Grok Bot skill pack for daily life-science paper triage. It fetches recent
+A Grok Bot skill pack for life-science paper triage. It fetches recent
 papers from PubMed and bioRxiv, scores them against your research topics,
-writes an Obsidian recommendation page, and produces full structured notes
-only for the papers marked must-read.
+and, when at least one paper is must-read or worth-read, writes an
+Obsidian recommendation page plus full structured notes for must-read
+papers. If a successful run finds nothing to recommend, it reports
+fetch counts in chat and does not create a page or notes.
 
 This is a Grok Bot port of [Daily-Paper-Bio](https://github.com/tachengtatangi/Daily-Paper-Bio),
 itself adapted from [huangkiki/dailypaper-skills](https://github.com/huangkiki/dailypaper-skills).
@@ -30,8 +32,9 @@ Papers from the last 7 days
 Read this paper https://pubmed.ncbi.nlm.nih.gov/41803465/
 ```
 
-You can also attach a Grok Bot routine so the digest runs every morning.
-An example prompt is in [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md).
+You can also attach a Grok Bot routine on an interval you choose
+(every 1, 3, or 7 days; default 3). An example prompt is in
+[`examples/routine-daily-papers.md`](examples/routine-daily-papers.md).
 A short sample recommendation page is in [`examples/digest-example.md`](examples/digest-example.md).
 
 ## What it does
@@ -40,8 +43,9 @@ A short sample recommendation page is in [`examples/digest-example.md`](examples
 - Scores them with your `research_interests`, `keywords`,
   `domain_boost_keywords`, `negative_keywords`, optional journal
   denylist, and optional CAS quartile filter.
-- Publishes a daily recommendation page with `must-read`, `worth-read`,
-  and `skip` buckets, plus a short daily judgment.
+- When something is recommended, publishes a recommendation page with
+  `must-read`, `worth-read`, and `skip` buckets, plus a short judgment.
+  Writes no page or notes when the run finds nothing to recommend.
 - You (the Grok Bot assistant) write the reviewer-style comments and
   notes; the scripts prepare evidence, validate anchors, and publish
   atomically.
@@ -95,8 +99,11 @@ Then, in Grok Bot:
 2. Tell the bot the checkout path. That path is `REPO_ROOT`. The
    `_shared/` directory must remain a sibling of `daily-papers/`.
 3. Edit `_shared/user-config.json` in the checkout (see below).
-4. Optionally create a morning routine from
+4. Optionally create a routine from
    [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md).
+   Choose how often it should run (every 1, 3, or 7 days; default 3)
+   and a time in your timezone. Each run uses `--days N` for that same
+   interval so nothing is missed between runs.
 
 If you later copy the tree into another skills directory, copy `_shared`
 and `daily-papers` and `paper-reader` together so imports keep working.
@@ -196,17 +203,24 @@ The bot should run `python3 daily-papers/run_pipeline.py` (or
 notes itself, then publish through the finalize commands. Details are in
 each skill's `SKILL.md`.
 
-## Daily routine
+## Routine interval
 
 [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) is
-a ready-to-adapt Grok Bot routine prompt. A typical schedule is every
-morning in your local timezone, for example `0 8 * * *` at 08:00. The
-saved prompt should name your topics, the vault path or the config file
-to read, whether to write full must-read notes, and whether to also send
-a short WeChat digest.
+a ready-to-adapt Grok Bot routine prompt. Pick an interval of N days —
+every 1, 3, or 7 days is a good starting set, and **3 is the default**,
+because a narrow topic rarely has new papers every day. Each run should
+use `--days N` so the lookback window is `[date-(N-1), date]` and
+nothing is missed between runs. Choose a time in your timezone, for
+example `0 8 * * *` (daily at 08:00), `0 8 */3 * *` or `@every 72h`
+(every 3 days), or `0 8 */7 * *` (every 7 days). The saved prompt
+should name your topics, the vault path or the config file to read,
+whether to write full must-read notes, and whether to also send a short
+WeChat digest.
 
 The companion WeChat bridge is a separate repository. If it is not
-installed, omit that step; the Obsidian page is still the main output.
+installed, omit that step. When papers are recommended, the Obsidian
+page is the main output; when none are, only the chat (and optional
+WeChat) summary is sent.
 
 ## Browser sessions and human checks
 
@@ -253,7 +267,12 @@ notes when an abstract is available.
 First set `min_quartile` to `4` and `min_score` to `1`, then inspect
 `RUN_DIR/fetch/filter-audit.json`. Typical causes are keywords that are
 too narrow, a strict quartile filter, or negative keywords that match
-too much.
+too much. When nothing is recommended, the pipeline does not write
+`DailyPapers/YYYY-MM-DD-论文推荐.md` or notes; the chat summary still
+lists how many records each source fetched, that zero papers were
+recommended, and the date window. If this happens often on a daily
+schedule, switch the routine to every 3 or 7 days and keep `--days`
+in sync with that interval.
 
 **Does this automatically commit my Obsidian vault?**
 

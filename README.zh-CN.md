@@ -2,8 +2,8 @@
 
 # Daily Paper Bio for Grok Bot
 
-这是一套给 Grok Bot 用的生命科学每日选文技能。它从 PubMed 和 bioRxiv
-抓取近期论文，按你配置的研究方向打分，写入 Obsidian 推荐页，并只为标成「必读」的论文生成完整的结构化笔记。
+这是一套给 Grok Bot 用的生命科学选文技能。它从 PubMed 和 bioRxiv
+抓取近期论文，按你配置的研究方向打分；只有出现「必读」或「值得看」的论文时，才会写入 Obsidian 推荐页，并只为「必读」论文生成完整的结构化笔记。如果一次成功运行后没有可推荐的论文，它只在对话里汇报抓取数量，不写推荐页，也不写笔记。
 
 本项目是 [Daily-Paper-Bio](https://github.com/tachengtatangi/Daily-Paper-Bio) 的 Grok Bot 移植版，原项目又改编自 [huangkiki/dailypaper-skills](https://github.com/huangkiki/dailypaper-skills)。原先的公开仓库面向 Codex。这里的 Python 流程已更新为 2026 年 11 月的本地 skill 版本，仓库根目录下的 `SKILL.md` 也已改写成给 Grok Bot 使用。面向 Codex 的 skill 文本保留在 [`codex/`](codex/README.md)。
 
@@ -23,13 +23,13 @@ Papers from the last 7 days
 Read this paper https://pubmed.ncbi.nlm.nih.gov/41803465/
 ```
 
-也可以加一条 Grok Bot 定时任务，每天早上自动跑。示例提示词见 [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md)。示例推荐页见 [`examples/digest-example.md`](examples/digest-example.md)。
+也可以加一条 Grok Bot 定时任务，按你选择的间隔运行（每 1、3 或 7 天；默认 3 天）。示例提示词见 [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md)。示例推荐页见 [`examples/digest-example.md`](examples/digest-example.md)。
 
 ## 它会做什么
 
 - 从 PubMed 和 bioRxiv 抓取近期论文。
 - 用你的 `research_interests`、`keywords`、`domain_boost_keywords`、`negative_keywords`、可选期刊黑名单和可选 CAS 分区进行筛选打分。
-- 生成每日推荐页，分成「必读 / 值得看 / 可跳过」，并附一段当日锐评。
+- 有可推荐论文时，生成推荐页，分成「必读 / 值得看 / 可跳过」，并附一段判断。没有可推荐的论文时，不写推荐页，也不写笔记。
 - 由 Grok Bot 撰写点评和笔记；脚本负责准备证据、校验原文锚点，并原子发布。
 - 只为必读论文生成完整结构化笔记（若本机有 MinerU，会优先用它抽 PDF 正文）。
 - 支持按 PubMed 链接、DOI、出版社页面、本地 PDF 或 bioRxiv PDF 阅读单篇。
@@ -68,7 +68,7 @@ python3 -m pip install -r daily-papers/requirements.txt
 1. 从该仓库加入这些带 `SKILL.md` 的目录：`daily-papers`、`daily-papers-fetch`、`daily-papers-review`、`daily-papers-notes`、`paper-reader`、`generate-mocs`。
 2. 告诉 Bot 仓库路径。这个路径就是 `REPO_ROOT`。`_shared/` 必须和 `daily-papers/` 放在同一层。
 3. 编辑仓库里的 `_shared/user-config.json`（见下文）。
-4. 如需每天自动跑，可用 [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) 创建定时任务。
+4. 如需自动跑，可用 [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) 创建定时任务。请选择间隔（每 1、3 或 7 天；默认 3 天）和时区里的运行时间。每次运行使用相同的 `--days N`，以免两次运行之间漏掉论文。
 
 如果以后要把文件复制到别的 skills 目录，请把 `_shared`、`daily-papers` 和 `paper-reader` 一起复制，以免导入路径断开。
 
@@ -152,11 +152,11 @@ cp _shared/user-config.local.json.example _shared/user-config.local.json
 
 Bot 应在 `REPO_ROOT` 下运行 `python3 daily-papers/run_pipeline.py`（或 `paper-reader/run_reader.py`），自己撰写决策和笔记，再通过 finalize 命令发布。细节见各 skill 的 `SKILL.md`。
 
-## 每日定时任务
+## 定时任务间隔
 
-[`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) 是一份可改的 Grok Bot 定时任务提示词。常见做法是按你的时区每天早上运行，例如 `0 8 * * *` 表示 08:00。提示词里应写明主题、vault 路径或要读取的配置文件、是否生成必读笔记，以及是否再发一份微信摘要。
+[`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) 是一份可改的 Grok Bot 定时任务提示词。请选择每隔 N 天运行一次——建议 1、3 或 7 天，**默认 3 天**，因为较窄的主题很少每天都有新论文。每次运行都应使用 `--days N`，回看窗口为 `[date-(N-1), date]`，这样两次运行之间不会漏文。再选择时区里的运行时间，例如每天 08:00 用 `0 8 * * *`，每 3 天用 `0 8 */3 * *` 或 `@every 72h`，每 7 天用 `0 8 */7 * *`。提示词里应写明主题、vault 路径或要读取的配置文件、是否生成必读笔记，以及是否再发一份微信摘要。
 
-微信桥接是另一个独立仓库。如果没有安装，就跳过这一步；Obsidian 推荐页仍然是主要输出。
+微信桥接是另一个独立仓库。如果没有安装，就跳过这一步。有可推荐论文时，Obsidian 推荐页是主要输出；没有可推荐论文时，只发送对话（以及可选的微信）摘要。
 
 ## 浏览器会话和人机验证
 
@@ -191,7 +191,7 @@ Daily-Paper-Bio/
 
 **为什么推荐结果是 0 篇？**
 
-先把 `min_quartile` 设为 `4`、`min_score` 设为 `1`，再查看 `RUN_DIR/fetch/filter-audit.json`。常见原因是关键词过窄、分区过滤过严，或负向词匹配过多。
+先把 `min_quartile` 设为 `4`、`min_score` 设为 `1`，再查看 `RUN_DIR/fetch/filter-audit.json`。常见原因是关键词过窄、分区过滤过严，或负向词匹配过多。没有可推荐论文时，流程不会写 `DailyPapers/YYYY-MM-DD-论文推荐.md`，也不会写笔记；对话摘要仍会列出各来源抓取数量、推荐为 0，以及日期窗口。如果按每天运行经常为空，把定时任务改成每 3 天或每 7 天，并让 `--days` 与该间隔保持一致。
 
 **它会自动提交我的 Obsidian 仓库吗？**
 

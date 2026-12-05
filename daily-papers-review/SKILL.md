@@ -30,9 +30,9 @@ Prepare continues only when fetch/enrich are in a publishable terminal
 state, `fetch-status.json` matches the run identity and candidate count,
 and every enabled source has an explicit coverage outcome. A network
 failure, a missing source status, or an unconfirmed empty fetch must not
-be published as a "zero result". `system_zero_result` is allowed only
+be treated as a "zero result". `system_zero_result` is allowed only
 when every enabled source fully succeeded and there were truly no
-candidates.
+candidates. Even then, do not write a recommendation page or notes.
 
 ## 2. Author pass: write decisions
 
@@ -162,9 +162,13 @@ python3 daily-papers/run_pipeline.py review-finalize "{RUN_DIR}"
 
 Finalize checks schema, run identity, candidate completeness, verbatim
 anchors, the independent audit and its coverage, evidence level, and
-Library concepts. It first commits the in-run recommendation artifact,
-then atomically mirrors it to `YYYY-MM-DD-论文推荐.md`. On failure, the
-previous official file and the current decisions are kept.
+Library concepts. It first commits the in-run recommendation artifact.
+Only if at least one paper is must-read or worth-read does it atomically
+mirror that artifact to `YYYY-MM-DD-论文推荐.md`. If nothing was
+recommended (including a confirmed `system_zero_result`), it returns
+`status: no_recommendations` with fetched counts, writes no vault page,
+and creates no note obligations. On a failed publish, the previous
+official file and the current decisions are kept.
 
 For a normal review, `daily_judgment` must be 2–4 non-empty complete
 sentences (consecutive terminal punctuation does not count as extra

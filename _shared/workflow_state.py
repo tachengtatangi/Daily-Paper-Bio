@@ -816,7 +816,7 @@ def prepare_review_commit(
     decisions_path: str | Path,
     audit_path: str | Path,
     staged_review_path: str | Path,
-    target_path: str | Path,
+    target_path: str | Path | None,
     desired_must_read: list[dict[str, Any]],
     counts: dict[str, int],
     *,
@@ -825,6 +825,7 @@ def prepare_review_commit(
     challenge_artifact_id: str,
     consumption_artifact_id: str,
     expected_hashes: dict[str, str],
+    publish_external: bool = True,
 ) -> None:
     """Atomically register review artifacts and reconcile all note duties."""
     desired = {stable_paper_id(paper): paper for paper in desired_must_read}
@@ -960,9 +961,16 @@ def prepare_review_commit(
             )
             obligations[paper_id] = current
 
+        if publish_external:
+            if target_path is None or str(target_path).strip() == "":
+                raise WorkflowStateError("review publication target is required")
+            resolved_target = str(Path(target_path).resolve())
+        else:
+            resolved_target = ""
         manifest["review_publication"] = {
             "status": "prepared",
-            "target_path": str(Path(target_path).resolve()),
+            "target_path": resolved_target,
+            "publish_external": bool(publish_external),
             "staged_path": review_record["path"],
             "artifact_id": review_id,
             "decisions_artifact_id": decisions_id,
@@ -991,18 +999,24 @@ def prepare_review_commit(
         manifest["error"] = ""
 
 
-def complete_review_commit(manifest_path: str | Path, target_path: str | Path) -> None:
+def complete_review_commit(manifest_path: str | Path, target_path: str | Path | None = None) -> None:
     """Confirm the external mirror and terminal state of a prepared review."""
-    target = Path(target_path).resolve()
     with locked_manifest(manifest_path) as manifest:
-        _validate_publication_target_locked(manifest, manifest_path, target)
         transaction = manifest.get("review_publication")
         if not isinstance(transaction, dict) or transaction.get("status") != "prepared":
             raise WorkflowStateError("review publication has no prepared transaction")
         if int(transaction.get("generation", -1)) != int(manifest.get("review_generation", 0)):
             raise WorkflowStateError("review publication generation is stale")
-        if str(target) != transaction.get("target_path"):
-            raise WorkflowStateError("review publication target changed")
+        publish_external = bool(transaction.get("publish_external", True))
+        if publish_external:
+            if target_path is None or str(target_path).strip() == "":
+                raise WorkflowStateError("review publication target is required")
+            target = Path(target_path).resolve()
+            _validate_publication_target_locked(manifest, manifest_path, target)
+            if str(target) != transaction.get("target_path"):
+                raise WorkflowStateError("review publication target changed")
+        else:
+            target = None
         if not _verify_artifact_locked(manifest, str(transaction["artifact_id"])):
             raise WorkflowStateError("review publication lineage is missing or changed")
         staged = Path(str(transaction.get("staged_path") or ""))
@@ -1011,6 +1025,40 @@ def complete_review_commit(manifest_path: str | Path, target_path: str | Path) -
         staged_bytes = staged.read_bytes()
         if sha256_bytes(staged_bytes) != transaction.get("sha256"):
             raise WorkflowStateError("staged review publication changed")
+        if not publish_external:
+            now = utc_now()
+            transaction.update({"status": "committed", "committed_at": now, "mirror_artifact_id": ""})
+            counts = transaction.get("counts", {})
+            manifest["stages"]["review"].update(
+                {
+                    "status": "complete",
+                    "error": "",
+                    "updated_at": now,
+                    "details": {
+                        "state": "committed_unpublished",
+                        "counts": counts,
+                        "publish_external": False,
+                    },
+                }
+            )
+            unfinished = [
+                item for item in manifest.get("note_obligations", {}).values()
+                if isinstance(item, dict) and item.get("status") not in {"complete", "waived"}
+            ]
+            if unfinished:
+                manifest["status"] = "awaiting_notes"
+            else:
+                manifest["stages"]["notes"].update(
+                    {
+                        "status": "complete",
+                        "error": "",
+                        "updated_at": now,
+                        "details": {"paper_count": 0},
+                    }
+                )
+                manifest["status"] = "awaiting_closeout"
+            manifest["error"] = ""
+            return
         atomic_write_bytes(target, staged_bytes)
         output_record = _artifact_record_locked(
             manifest,

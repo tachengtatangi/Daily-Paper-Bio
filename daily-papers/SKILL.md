@@ -23,9 +23,11 @@ hard-coded here.
 
 ## Date window
 
-- Today / daily: `--days 1`
-- Last N days: `--days N`
-- `--date` is the inclusive end date. The window is `[date-(N-1), date]`.
+- The owner chooses a run interval of N days (suggest 1, 3, or 7; default
+  3, because a narrow topic rarely has new papers every day). Each run
+  must use `--days N` so the window is `[date-(N-1), date]` and nothing is
+  missed between runs.
+- An on-demand single day: `--days 1`.
 - If the user gives an explicit closed range such as `2026-03-21` to
   `2026-03-24`, normalize the dates and pass `--date 2026-03-24 --days 4`.
 
@@ -70,9 +72,13 @@ python3 daily-papers/run_pipeline.py review-finalize "{RUN_DIR}"
 ```
 
 When there are zero candidates, do not write decisions or invent a second
-reviewer. A `system_zero_result` page is published only if every enabled
-source completed successfully and truly returned nothing. Stop if fetch or
-source coverage failed.
+reviewer. A confirmed `system_zero_result` is allowed only if every enabled
+source completed successfully and truly returned nothing; stop if fetch or
+source coverage failed. After `review-finalize`, if there is no must-read
+and no worth-read paper (including a confirmed zero-candidate result), do
+not write `DailyPapers/YYYY-MM-DD-论文推荐.md` or any notes. Report in
+chat the fetched count per source, that 0 papers were relevant or
+recommended, and the date window.
 
 ## 3. Must-read notes
 
@@ -97,12 +103,16 @@ land. It is idempotent and does not regex-rewrite old Markdown.
 
 ## Done when
 
-- The recommendation page passed structured validation and was published atomically.
+- If at least one paper is must-read or worth-read, the recommendation
+  page passed structured validation and was published atomically.
+- If nothing was recommended, no vault page or notes were written, and
+  the chat report lists fetch counts, 0 relevant/recommended, and the window.
 - Every must-read job is `complete` or the user explicitly `waived` it.
   `blocked_access`, `human_action_required`, and `failed` stay unfinished
   and are reported paper by paper.
-- Closeout, history, and MOCs may cover the completed subset; unfinished
-  jobs must not be swallowed by history dedup.
+- Closeout may still update history; it must not write a page when
+  nothing was recommended. Unfinished jobs must not be swallowed by
+  history dedup.
 - The final summary reports fetch, review, PDF, MinerU, figures, note QA,
   and index status item by item.
 

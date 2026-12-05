@@ -1196,6 +1196,55 @@ def render_review(
     return "\n".join(lines).rstrip() + "\n"
 
 
+
+def has_recommendations(decisions: dict[str, Any]) -> bool:
+    """True when the review kept at least one must-read or worth-read paper."""
+    for item in decisions.get("papers") or []:
+        if isinstance(item, dict) and item.get("decision") in {"must_read", "worth_read"}:
+            return True
+    return False
+
+
+def fetch_window_report(
+    manifest: dict[str, Any],
+    job: dict[str, Any],
+    counts: dict[str, int],
+) -> dict[str, Any]:
+    """Chat-facing counts: fetched per source, triage hits, and the date window."""
+    fetched = {"pubmed": 0, "biorxiv": 0}
+    status: dict[str, Any] | None = None
+    try:
+        record = (manifest.get("artifacts") or {}).get("fetch-status")
+        path = Path(str((record or {}).get("path") or ""))
+        if path.is_file():
+            status = read_json_object(path)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        status = None
+    if isinstance(status, dict):
+        pubmed = status.get("pubmed_stats") or {}
+        biorxiv = status.get("biorxiv_stats") or {}
+        if isinstance(pubmed, dict):
+            fetched["pubmed"] = int(pubmed.get("fetched_id_count") or 0)
+        if isinstance(biorxiv, dict):
+            fetched["biorxiv"] = int(biorxiv.get("raw_total") or 0)
+    else:
+        outcomes = ((job.get("source_coverage") or {}).get("source_outcomes") or {})
+        if isinstance(outcomes, dict):
+            for name in fetched:
+                item = outcomes.get(name)
+                if isinstance(item, dict):
+                    fetched[name] = int(item.get("paper_count") or 0)
+    recommended = int(counts.get("must_read") or 0) + int(counts.get("worth_read") or 0)
+    return {
+        "fetched": fetched,
+        "relevant": len(job.get("candidates") or []),
+        "recommended": recommended,
+        "window": job.get("window"),
+        "days": job.get("days"),
+        "report_date": job.get("report_date"),
+    }
+
+
 def finalize_review(run_dir: str | Path, output_path: str | Path | None = None) -> dict[str, Any]:
     run_root = Path(run_dir).resolve()
     manifest_path = run_root / "run-manifest.json"
@@ -1326,10 +1375,15 @@ def finalize_review(run_dir: str | Path, output_path: str | Path | None = None) 
         rendered_hash = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
         published_path = run_root / "review" / "published" / f"review-{rendered_hash[:16]}.md"
         atomic_write_text(published_path, rendered, encoding="utf-8")
+        publish_page = has_recommendations(decisions)
         target = (
-            Path(output_path)
-            if output_path
-            else daily_papers_dir() / f"{job['report_date']}-论文推荐.md"
+            (
+                Path(output_path)
+                if output_path
+                else daily_papers_dir() / f"{job['report_date']}-论文推荐.md"
+            )
+            if publish_page
+            else None
         )
         prepare_review_commit(
             manifest_path,
@@ -1348,21 +1402,28 @@ def finalize_review(run_dir: str | Path, output_path: str | Path | None = None) 
                 "audit": sha256_file(accepted_audit_path),
                 "review": sha256_file(published_path),
             },
+            publish_external=publish_page,
         )
-        with publication_lease(
-            target,
-            report_date=str(manifest["report_date"]),
-            created_at=str(manifest["created_at"]),
-            run_id=str(manifest["run_id"]),
-            phase="review",
-        ) as lease:
-            complete_review_commit(manifest_path, target)
-            lease.commit(sha256_file(target))
+        if publish_page:
+            with publication_lease(
+                target,
+                report_date=str(manifest["report_date"]),
+                created_at=str(manifest["created_at"]),
+                run_id=str(manifest["run_id"]),
+                phase="review",
+            ) as lease:
+                complete_review_commit(manifest_path, target)
+                lease.commit(sha256_file(target))
+        else:
+            complete_review_commit(manifest_path, None)
+        report = fetch_window_report(read_json_object(manifest_path), job, counts)
         return {
-            "status": "complete",
-            "output_path": str(target),
+            "status": "complete" if publish_page else "no_recommendations",
+            "published": publish_page,
+            "output_path": str(target) if publish_page else None,
             "counts": counts,
-            "must_read_pending": counts["must_read"],
+            "must_read_pending": counts["must_read"] if publish_page else 0,
+            **report,
         }
     except (WorkflowStateError, OSError, json.JSONDecodeError) as exc:
         record_failure(
