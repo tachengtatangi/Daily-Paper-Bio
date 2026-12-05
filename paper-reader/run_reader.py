@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-entry paper reader pipeline with model-first note generation."""
+"""Single-entry paper evidence acquisition and resumable note-job pipeline."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import ast
 import base64
 import html
+import hashlib
 import importlib.util
 import io
 import json
@@ -44,6 +45,7 @@ except Exception:
 
 from reader_quality import (
     browser_record_has_fulltext,
+    count_article_section_hits,
     looks_like_full_article,
     page_is_cookie_wall,
     pdf_text_quality,
@@ -55,23 +57,11 @@ from reader_pdf_text import (
     extract_pdf_text_from_bytes as _extract_pdf_text_from_bytes_impl,
     extract_pdf_text_with_mineru as _extract_pdf_text_with_mineru_impl,
     extract_pdf_text_with_pdftotext as _extract_pdf_text_with_pdftotext_impl,
-    paper_reader_mineru_cleanup_enabled as _paper_reader_mineru_cleanup_enabled_impl,
     upgrade_record_with_mineru_text as _upgrade_record_with_mineru_text_impl,
-)
-from reader_generation import (
-    SECTION_KEYS,
-    _repair_english_fields,
-    build_fallback_sections,
-    build_generation_prompt,
-    build_rewrite_prompt,
-    needs_chinese_rewrite,
-    parse_sections_output,
 )
 from reader_text import (
     _normalize_related_concepts,
     article_sentences,
-    build_metadata_table,
-    build_sources_list,
     clean_author_candidates,
     clean_record_title,
     clean_structured_text,
@@ -87,7 +77,6 @@ from reader_text import (
     normalize_whitespace,
     parse_doi_candidate,
     render_figure_takeaways_text,
-    render_note_section_text,
     safe_filename,
     sanitize_model_text,
     sentence_chunks,
@@ -101,8 +90,16 @@ SHARED_DIR = SCRIPT_DIR.parent / "_shared"
 if str(SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_DIR))
 
-from user_config import ncbi_api_key, obsidian_vault_path, paper_notes_dir, pdf_picture_root_dir, elsevier_api_key, llm_config
-from runtime_cleanup import cleanup_mineru_non_markdown, format_cleanup_summary
+from user_config import ncbi_api_key, obsidian_vault_path, pdf_picture_root_dir, elsevier_api_key
+from note_workflow import prepare_note_job
+from workflow_state import safe_component, stable_paper_id
+from html_figures import _extract_html_fig_candidates, _figure_source_candidates, downloaded_figure_record
+
+
+def _bind_downloaded_figure(item: dict, path: Path | str, source_url: str) -> dict:
+    fields = {key: value for key, value in item.items() if key not in {"path", "source_url"}}
+    fields.setdefault("label", fields.get("alt", ""))
+    return downloaded_figure_record(path, source_url, **fields)
 
 
 def load_module(name: str, path: Path):
@@ -151,6 +148,11 @@ def fetch_url(url: str, timeout: int = 60, headers: dict[str, str] | None = None
     req = Request(url, headers=request_headers)
     with urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def fetch_html_page(url: str) -> tuple[str, str]:
+    with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=60) as response:
+        return response.geturl(), response.read().decode("utf-8", errors="replace")
 
 
 def add_ncbi_api_key(params: dict[str, str]) -> dict[str, str]:
@@ -615,14 +617,14 @@ def _download_pmc_xml_figures(pmc_id: str, identifier: str, figure_specs: list[d
                     continue
             saved_paths.append(str(target))
             saved_items.append(
-                {
+                _bind_downloaded_figure({
                     "index": spec.get("index", pos),
                     "label": spec.get("label", ""),
                     "caption": spec.get("caption", ""),
                     "source": "pmc-xml",
                     "source_url": url,
                     "path": str(target),
-                }
+                }, target, url)
             )
             break
     return saved_paths, saved_items
@@ -953,27 +955,25 @@ def fetch_pubmed_by_doi(doi: str) -> dict:
         return {}
 
 
+def _html_citation_metadata(html_text: str) -> tuple[dict, list[str]]:
+    soup = BeautifulSoup(html_text, "html.parser")
+    meta = {}
+    authors = []
+    for tag in soup.find_all("meta"):
+        name = str(tag.get("name") or tag.get("property") or "").lower()
+        content = normalize_whitespace(str(tag.get("content") or ""))
+        if name and content:
+            meta[name] = content
+            if name == "citation_author":
+                authors.append(content)
+    return meta, authors
+
+
 def parse_html_metadata(url: str, html_text: str) -> dict:
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
     page_title = html.unescape(normalize_whitespace(title_match.group(1))) if title_match else ""
 
-    meta = {}
-    for match in re.finditer(
-        r'<meta[^>]+(?:name|property)=["\']([^"\']+)["\'][^>]+content=["\']([^"\']*)["\']',
-        html_text,
-        re.IGNORECASE,
-    ):
-        meta[match.group(1).lower()] = html.unescape(normalize_whitespace(match.group(2)))
-
-    citation_authors = [
-        html.unescape(normalize_whitespace(match.group(1)))
-        for match in re.finditer(
-            r'<meta[^>]+name=["\']citation_author["\'][^>]+content=["\']([^"\']*)["\']',
-            html_text,
-            re.IGNORECASE,
-        )
-        if normalize_whitespace(match.group(1))
-    ]
+    meta, citation_authors = _html_citation_metadata(html_text)
 
     body_text = html.unescape(re.sub(r"<[^>]+>", " ", html_text))
     body_text = normalize_whitespace(body_text)
@@ -981,9 +981,9 @@ def parse_html_metadata(url: str, html_text: str) -> dict:
     doi = meta.get("citation_doi", "") or meta.get("dc.identifier", "")
     doi = parse_doi_candidate(doi.replace("doi:", "").strip()) if doi else ""
 
-    pdf_url = ""
+    pdf_url = urljoin(url, meta["citation_pdf_url"]) if meta.get("citation_pdf_url") else ""
     pdf_match = re.search(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html_text, re.IGNORECASE)
-    if pdf_match:
+    if pdf_match and not pdf_url:
         pdf_url = urljoin(url, html.unescape(pdf_match.group(1)))
 
     image_url = meta.get("og:image", "") or meta.get("twitter:image", "")
@@ -1020,31 +1020,15 @@ def parse_html_metadata(url: str, html_text: str) -> dict:
 
 
 def fetch_generic_web(url: str) -> dict:
-    raw = fetch_url(url).decode("utf-8", errors="replace")
-    return parse_html_metadata_v2(url, raw)
+    final_url, raw = fetch_html_page(url)
+    return parse_html_metadata_v2(final_url, raw)
 
 
 def parse_html_metadata_v2(url: str, html_text: str) -> dict:
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
     page_title = html.unescape(normalize_whitespace(title_match.group(1))) if title_match else ""
 
-    meta = {}
-    for match in re.finditer(
-        r'<meta[^>]+(?:name|property)=["\']([^"\']+)["\'][^>]+content=["\']([^"\']*)["\']',
-        html_text,
-        re.IGNORECASE,
-    ):
-        meta[match.group(1).lower()] = html.unescape(normalize_whitespace(match.group(2)))
-
-    citation_authors = [
-        html.unescape(normalize_whitespace(match.group(1)))
-        for match in re.finditer(
-            r'<meta[^>]+name=["\']citation_author["\'][^>]+content=["\']([^"\']*)["\']',
-            html_text,
-            re.IGNORECASE,
-        )
-        if normalize_whitespace(match.group(1))
-    ]
+    meta, citation_authors = _html_citation_metadata(html_text)
 
     jsonld_authors: list[str] = []
     jsonld_keywords: list[str] = []
@@ -1115,9 +1099,9 @@ def parse_html_metadata_v2(url: str, html_text: str) -> dict:
     )
     doi = parse_doi_candidate(str(doi).replace("doi:", "").strip()) if doi else ""
 
-    pdf_url = ""
+    pdf_url = urljoin(url, meta["citation_pdf_url"]) if meta.get("citation_pdf_url") else ""
     pdf_match = re.search(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html_text, re.IGNORECASE)
-    if pdf_match:
+    if pdf_match and not pdf_url:
         pdf_url = urljoin(url, html.unescape(pdf_match.group(1)))
 
     image_url = meta.get("og:image", "") or meta.get("twitter:image", "")
@@ -1659,60 +1643,7 @@ def extract_main_text_from_html(url: str, html_text: str, fallback_body: str = "
 
 
 def collect_html_figure_candidates(html_text: str, base_url: str) -> list[dict]:
-    soup = BeautifulSoup(html_text, "lxml")
-    candidates = []
-    seen = set()
-
-    def pick_src(tag) -> str:
-        for attr in (
-            "src",
-            "data-src",
-            "data-lazy-src",
-            "data-original",
-            "data-img-src",
-            "data-full-size-image-src",
-            "data-srcset",
-            "srcset",
-        ):
-            raw = (tag.get(attr) or "").strip()
-            if not raw:
-                continue
-            if attr.endswith("srcset"):
-                first = raw.split(",")[0].strip()
-                if first:
-                    return first.split()[0]
-                continue
-            return raw
-        return ""
-
-    figures = soup.select("figure")
-    for idx, fig in enumerate(figures):
-        img = fig.find("img")
-        if not img:
-            img = fig.find("source")
-        if not img:
-            continue
-        src = pick_src(img)
-        if not src:
-            continue
-        src = urljoin(base_url, src)
-        caption_node = fig.find("figcaption")
-        caption = normalize_whitespace(caption_node.get_text(" ", strip=True) if caption_node else "")
-        key = (src, caption)
-        if key in seen:
-            continue
-        seen.add(key)
-        candidates.append(
-            {
-                "index": idx,
-                "href": urljoin(base_url, (fig.find("a", href=True).get("href") if fig.find("a", href=True) else "").strip()) if fig.find("a", href=True) else "",
-                "src": src,
-                "caption": caption,
-                "alt": normalize_whitespace(img.get("alt", "")),
-                "source": "figure",
-            }
-        )
-    return candidates
+    return _extract_html_fig_candidates(html_text, base_url)
 
 
 def filter_image_candidates(items: list[dict], base_url: str) -> list[dict]:
@@ -1782,267 +1713,68 @@ def filter_image_candidates(items: list[dict], base_url: str) -> list[dict]:
     return filtered[:6]
 
 
-def save_html_figure_urls(figure_candidates: list[dict], identifier: str, referer: str = "") -> tuple[list[str], list[dict]]:
+def save_html_figure_urls(
+    figure_candidates: list[dict], identifier: str, referer: str = "", *, context=None,
+) -> tuple[list[str], list[dict]]:
     if not PDF_SAVE_DIR or not figure_candidates:
         return [], []
+    try:
+        from PIL import Image
+    except ImportError:
+        print("Figure image validation unavailable; no HTML figure saved.", file=sys.stderr)
+        return [], []
+
     out_dir = PDF_SAVE_DIR / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: list[str] = []
     saved_items: list[dict] = []
     for pos, item in enumerate(figure_candidates[:4], start=1):
-        srcs = [item.get("href", ""), item.get("src", "")]
-        preferred_sources = []
-        for candidate_src in srcs:
-            candidate_src = candidate_src or ""
-            if candidate_src and candidate_src not in preferred_sources:
-                preferred_sources.append(candidate_src)
-        if not preferred_sources:
-            continue
-        for src in preferred_sources:
-            ext = Path(urlparse(src).path).suffix.lower()
-            if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
-                ext = ".png"
-            target = out_dir / safe_filename(f"{identifier}-html-figure-{pos}")
-            target = target.with_suffix(ext)
-            try:
-                data = fetch_url(src, timeout=120, headers={"Referer": referer})
-                if len(data) < 15_000:
-                    continue
-                target.write_bytes(data)
-                width, height = read_png_size(target)
-                if width and height and (width < 220 or height < 220):
-                    target.unlink(missing_ok=True)
-                    continue
-                saved_paths.append(str(target))
-                saved_items.append({**item, "path": str(target), "source_url": src})
-                break
-            except Exception:
+        for src in _figure_source_candidates(item):
+            if urlparse(src).scheme not in {"http", "https"}:
                 continue
-    return saved_paths, saved_items
-
-
-def save_html_figure_urls_with_playwright_context(base: list[str], figure_candidates: list[dict], identifier: str) -> tuple[list[str], list[dict]]:
-    if not PDF_SAVE_DIR or not figure_candidates:
-        return [], []
-    out_dir = PDF_SAVE_DIR / "figures"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="playwright_fig_ctx_"))
-    saved_paths: list[str] = []
-    saved_items: list[dict] = []
-    try:
-        for pos, item in enumerate(figure_candidates[:4], start=1):
-            source_candidates = []
-            for candidate_src in [item.get("href", ""), item.get("src", "")]:
-                candidate_src = normalize_whitespace(candidate_src)
-                if candidate_src and candidate_src not in source_candidates:
-                    source_candidates.append(candidate_src)
-            if not source_candidates:
-                continue
-            for src in source_candidates:
-                ext = ".png"
-                temp_target = (temp_dir / safe_filename(f"{identifier}-html-figure-{pos}")).with_suffix(ext)
-                final_target = (out_dir / safe_filename(f"{identifier}-html-figure-{pos}")).with_suffix(ext)
-                js = (
-                    f"const url = {json.dumps(src)};"
-                    f"const target = {json.dumps(temp_target.as_posix())};"
-                    "const p = await page.context().newPage();"
-                    "try {"
-                    "  const resp = await p.goto(url, { waitUntil: 'commit', timeout: 120000 });"
-                    "  const body = resp ? await resp.body() : Buffer.from('');"
-                    "  const ct = ((resp && resp.headers()['content-type']) || '').toLowerCase();"
-                    "  if (resp && resp.status() === 200 && ct.startsWith('image/') && body.length > 15000) {"
-                    "    await p.screenshot({ path: target, fullPage: true }).catch(() => {});"
-                    "    if (!body.length) {"
-                    "      await p.screenshot({ path: target, fullPage: true }).catch(() => {});"
-                    "    }"
-                    "    await p.close().catch(() => {});"
-                    "    return JSON.stringify({ ok: true, url, status: resp.status(), len: body.length, contentType: ct });"
-                    "  }"
-                    "  await p.close().catch(() => {});"
-                    "  return JSON.stringify({ ok: false, url, status: resp ? resp.status() : 0, len: body.length, contentType: ct });"
-                    "} catch (e) {"
-                    "  await p.close().catch(() => {});"
-                    "  return JSON.stringify({ ok: false, url, error: String(e) });"
-                    "}"
-                )
+            # Reuse the live context's response bytes, never its rendered pixels.
+            for browser_request in ([True, False] if context is not None else [False]):
+                response = None
                 try:
-                    result = subprocess.run(
-                        base + ["run-code", js],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=120,
-                    )
-                    if result.returncode != 0 or not temp_target.exists():
-                        continue
-                    width, height = read_png_size(temp_target)
-                    if width and height and (width < 220 or height < 220):
-                        temp_target.unlink(missing_ok=True)
-                        continue
-                    if temp_target.stat().st_size < 15_000:
-                        temp_target.unlink(missing_ok=True)
-                        continue
-                    shutil.copy2(temp_target, final_target)
-                    saved_paths.append(str(final_target))
-                    saved_items.append({**item, "path": str(final_target), "source_url": src})
+                    source_url = src
+                    if browser_request:
+                        response = context.request.get(
+                            src, timeout=120000, headers={"Referer": referer} if referer else {},
+                        )
+                        if response.status != 200 or not response.headers.get("content-type", "").lower().startswith("image/"):
+                            continue
+                        data = response.body()
+                        source_url = response.url
+                    else:
+                        data = fetch_url(src, timeout=120, headers={"Referer": referer})
+                    with Image.open(io.BytesIO(data)) as image:
+                        ext = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "GIF": ".gif"}.get(image.format)
+                        if not ext or min(image.size) < 220:
+                            continue
+                        image.verify()
+                    with Image.open(io.BytesIO(data)) as image:
+                        image.load()
+                    stem = safe_filename(identifier)[:72]
+                    digest = hashlib.sha256(data).hexdigest()[:12]
+                    target = out_dir / f"{stem}-html-figure-{pos}-{digest}{ext}"
+                    target.write_bytes(data)
+                    record = _bind_downloaded_figure(item, target, source_url)
+                    saved_paths.append(str(target))
+                    saved_items.append(record)
                     break
                 except Exception:
                     continue
-        return saved_paths, saved_items
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def capture_playwright_figures(base: list[str], identifier: str, figure_candidates: list[dict]) -> tuple[list[str], list[dict]]:
-    if not PDF_SAVE_DIR or not figure_candidates:
-        return [], []
-    out_dir = PDF_SAVE_DIR / "figures"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="playwright_figshot_"))
-    saved_paths: list[str] = []
-    saved_items: list[dict] = []
-    try:
-        for pos, item in enumerate(figure_candidates[:4], start=1):
-            idx = int(item.get("index", pos - 1))
-            temp_target = (temp_dir / safe_filename(f"{identifier}-html-figure-{idx+1}")).with_suffix(".png")
-            final_target = (out_dir / safe_filename(f"{identifier}-html-figure-{idx+1}")).with_suffix(".png")
-            href_key = Path(urlparse(item.get("href", "")).path).name
-            src_key = Path(urlparse(item.get("src", "")).path).name
-            caption_hint = normalize_whitespace(item.get("caption", "")).split("\n", 1)[0][:80]
-            if href_key or src_key:
-                key = href_key or src_key
-                js = (
-                    f"const linked = page.locator('figure a[href*={json.dumps(key)}], figure img[src*={json.dumps(key)}]').first();"
-                    "let fig = null;"
-                    "if (await linked.count()) { fig = linked.locator('xpath=ancestor::figure[1]'); }"
-                    "if (!fig && await page.locator('figure').count()) {"
-                    f"  fig = page.locator('figure').nth({idx});"
-                    "}"
-                    "if (fig) {"
-                    "  await fig.scrollIntoViewIfNeeded().catch(() => {});"
-                    "  const img = fig.locator('img').first();"
-                    "  await img.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});"
-                    "  await page.waitForFunction(el => !el || (el.complete && (el.naturalWidth || 0) > 250), await img.elementHandle().catch(() => null), { timeout: 8000 }).catch(() => {});"
-                    "  await page.waitForTimeout(1200);"
-                    f"  await fig.screenshot({{ path: {json.dumps(str(temp_target))}, animations: 'disabled' }});"
-                    "}"
-                )
-            elif caption_hint:
-                js = (
-                    "const loc = page.locator('figure').filter({ hasText: "
-                    + json.dumps(caption_hint)
-                    + " }).first();"
-                    "if (await loc.count()) {"
-                    "  await loc.scrollIntoViewIfNeeded().catch(() => {});"
-                    "  const img = loc.locator('img').first();"
-                    "  await img.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});"
-                    "  await page.waitForTimeout(1200);"
-                    f"  await loc.screenshot({{ path: {json.dumps(str(temp_target))}, animations: 'disabled' }});"
-                    "}"
-                )
+                finally:
+                    if response is not None:
+                        try:
+                            response.dispose()
+                        except Exception:
+                            pass
             else:
-                js = (
-                    "const loc = page.locator('figure');"
-                    f"const count = await loc.count();"
-                    f"if ({idx} < count) {{"
-                    f"  const fig = loc.nth({idx});"
-                    "  await fig.scrollIntoViewIfNeeded().catch(() => {});"
-                    "  const img = fig.locator('img').first();"
-                    "  await img.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});"
-                    "  await page.waitForTimeout(1200);"
-                    f"  await fig.screenshot({{ path: {json.dumps(str(temp_target))}, animations: 'disabled' }});"
-                    "}"
-                )
-            try:
-                result = subprocess.run(
-                    base + ["run-code", js],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=120,
-                )
-                if result.returncode != 0 or not temp_target.exists():
-                    continue
-                width, height = read_png_size(temp_target)
-                if temp_target.stat().st_size < 25_000:
-                    continue
-                if width and height and (width < 220 or height < 220):
-                    continue
-                shutil.copy2(temp_target, final_target)
-                saved_paths.append(str(final_target))
-                saved_items.append({**item, "path": str(final_target), "source_url": item.get("href", "") or item.get("src", "")})
-            except Exception:
                 continue
-        return saved_paths, saved_items
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def capture_playwright_images(base: list[str], identifier: str, image_candidates: list[dict]) -> tuple[list[str], list[dict]]:
-    if not PDF_SAVE_DIR or not image_candidates:
-        return [], []
-    out_dir = PDF_SAVE_DIR / "figures"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    saved_paths: list[str] = []
-    saved_items: list[dict] = []
-    for pos, item in enumerate(image_candidates[:4], start=1):
-        idx = int(item.get("index", pos - 1))
-        src = item.get("src", "")
-        src_key = Path(urlparse(src).path).name
-        target = out_dir / safe_filename(f"{identifier}-img-{idx+1}")
-        target = target.with_suffix(".png")
-        if src_key:
-            js = (
-                f"const exact = page.locator('img[src*={json.dumps(src_key)}]').first();"
-                "if (await exact.count()) {"
-                "  await exact.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});"
-                "  await exact.scrollIntoViewIfNeeded().catch(() => {});"
-                "  await page.waitForTimeout(1200);"
-                f"  await exact.screenshot({{ path: {json.dumps(str(target))}, animations: 'disabled' }});"
-                "} else {"
-                "  const loc = page.locator('img');"
-                f"  const count = await loc.count();"
-                f"  if ({idx} < count) {{"
-                f"    await loc.nth({idx}).waitFor({{ state: 'visible', timeout: 5000 }}).catch(() => {{}});"
-                f"    await loc.nth({idx}).scrollIntoViewIfNeeded().catch(() => {{}});"
-                f"    await page.waitForTimeout(1200);"
-                f"    await loc.nth({idx}).screenshot({{ path: {json.dumps(str(target))}, animations: 'disabled' }});"
-                "  }"
-                "}"
-            )
-        else:
-            js = (
-                "const loc = page.locator('img');"
-                f"const count = await loc.count();"
-                f"if ({idx} < count) {{"
-                f"  await loc.nth({idx}).waitFor({{ state: 'visible', timeout: 5000 }}).catch(() => {{}});"
-                f"  await loc.nth({idx}).scrollIntoViewIfNeeded().catch(() => {{}});"
-                f"  await page.waitForTimeout(1200);"
-                f"  await loc.nth({idx}).screenshot({{ path: {json.dumps(str(target))}, animations: 'disabled' }});"
-                "}"
-            )
-        try:
-            result = subprocess.run(
-                base + ["run-code", js],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-            )
-            if result.returncode != 0 or not target.exists():
-                continue
-            width, height = read_png_size(target)
-            if target.stat().st_size < 15_000:
-                continue
-            if width and height and (width < 220 or height < 220):
-                continue
-            saved_paths.append(str(target))
-            saved_items.append({**item, "path": str(target)})
-        except Exception:
-            continue
+            break
+    if not saved_paths:
+        print("Figure image download unavailable; no HTML figure saved.", file=sys.stderr)
     return saved_paths, saved_items
 
 
@@ -2166,7 +1898,7 @@ def capture_playwright_snapshot(base: list[str], out_path: Path) -> dict:
         return {}
 
 
-def parse_local_pdf_file(path: Path, merge_doi: bool = False) -> dict:
+def parse_local_pdf_file(path: Path, merge_doi: bool = False, *, extract_figures: bool = True) -> dict:
     data = path.read_bytes()
     mineru_info = extract_pdf_text_with_mineru(path, path.stem)
     text = mineru_info.get("text") or extract_pdf_text_from_bytes(data, temp_pdf_path=path)
@@ -2215,7 +1947,7 @@ def parse_local_pdf_file(path: Path, merge_doi: bool = False) -> dict:
         # PyMuPDF-based extraction: finds Figure 1 by caption, produces one
         # well-cropped PNG at high resolution.  Falls back to pdfimages if
         # PyMuPDF is unavailable or returns nothing.
-        "figure_paths": extract_fig1_pymupdf(path, path.stem) or extract_pdf_images(path, path.stem),
+        "figure_paths": (extract_fig1_pymupdf(path, path.stem) or extract_pdf_images(path, path.stem)) if extract_figures else [],
     }
     if mineru_info.get("markdown_path"):
         record["mineru_markdown"] = mineru_info.get("markdown_path", "")
@@ -2282,7 +2014,8 @@ def print_current_page_to_pdf(base: list[str], headed: bool, identifier: str) ->
                 pdf_path = target
             except Exception:
                 saved_path = str(pdf_path)
-        record = parse_local_pdf_file(pdf_path, merge_doi=False)
+        # A printed webpage is not an original publisher figure source.
+        record = parse_local_pdf_file(pdf_path, merge_doi=False, extract_figures=False)
         if saved_path:
             record["downloaded_pdf"] = saved_path
         return record
@@ -2295,113 +2028,6 @@ def print_current_page_to_pdf(base: list[str], headed: bool, identifier: str) ->
             pass
 
 
-def capture_python_playwright_primary_figure(page, identifier: str) -> tuple[list[str], list[dict]]:
-    if not PDF_SAVE_DIR:
-        return [], []
-    out_dir = PDF_SAVE_DIR / "figures"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    figure_paths: list[str] = []
-    figure_items: list[dict] = []
-    try:
-        figures = page.locator("figure")
-        count = min(figures.count(), 4)
-    except Exception:
-        count = 0
-    for idx in range(count):
-        try:
-            fig = figures.nth(idx)
-            fig.scroll_into_view_if_needed(timeout=6000)
-            page.wait_for_timeout(1800)
-            fig_text = ""
-            try:
-                fig_text = normalize_whitespace(fig.inner_text(timeout=3000))
-            except Exception:
-                fig_text = ""
-            img = fig.locator("img").first
-            try:
-                img.wait_for(state="visible", timeout=8000)
-            except Exception:
-                pass
-            natural_width = 0
-            try:
-                natural_width = page.evaluate("(el) => el ? (el.naturalWidth || 0) : 0", img.element_handle(timeout=3000))
-            except Exception:
-                natural_width = 0
-            box = fig.bounding_box()
-            if not box or box.get("width", 0) < 220 or box.get("height", 0) < 220:
-                continue
-            if (
-                box.get("height", 0) > 850
-                and (
-                    "abstract" in fig_text.lower()
-                    or "review article" in fig_text.lower()
-                    or identifier[:40].lower() in fig_text.lower()
-                )
-            ):
-                continue
-            target = (out_dir / safe_filename(f"{identifier}-html-figure-{idx+1}")).with_suffix(".png")
-            if natural_width > 10:
-                fig.screenshot(path=str(target))
-            else:
-                viewer_saved = False
-                try:
-                    fig.screenshot(path=str(target))
-                    if target.exists() and target.stat().st_size >= 25_000:
-                        viewer_saved = True
-                except Exception:
-                    viewer_saved = False
-                try:
-                    if viewer_saved:
-                        pass
-                    else:
-                        viewer = fig.get_by_text("Open in figure viewer").first
-                        if viewer.count() > 0:
-                            viewer.click(timeout=5000, force=True)
-                            page.wait_for_timeout(3000)
-                            clip = {
-                                "x": max(0, box["x"] - 40),
-                                "y": max(0, box["y"] - 220),
-                                "width": min(950, box["width"] + 140),
-                                "height": min(1000, box["height"] + 420),
-                            }
-                            page.screenshot(path=str(target), clip=clip)
-                            viewer_saved = True
-                            try:
-                                page.keyboard.press("Escape")
-                                page.wait_for_timeout(800)
-                            except Exception:
-                                pass
-                except Exception:
-                    viewer_saved = False
-                if not viewer_saved:
-                    fig.screenshot(path=str(target))
-            if not target.exists() or target.stat().st_size < 25_000:
-                target.unlink(missing_ok=True)
-                continue
-            caption = ""
-            source_url = ""
-            try:
-                caption = normalize_whitespace(fig.locator("figcaption").first.inner_text(timeout=3000))
-            except Exception:
-                pass
-            try:
-                source_url = normalize_whitespace(img.get_attribute("src", timeout=3000) or "")
-            except Exception:
-                pass
-            figure_paths.append(str(target))
-            figure_items.append(
-                {
-                    "index": idx,
-                    "path": str(target),
-                    "caption": caption,
-                    "source_url": source_url,
-                    "source": "figure",
-                }
-            )
-            break
-        except Exception:
-            continue
-    return figure_paths, figure_items
 
 
 def collect_python_playwright_pdf_candidates(page, current_url: str) -> list[str]:
@@ -2472,7 +2098,8 @@ def fetch_web_with_python_playwright(url: str, headed: bool = False) -> dict:
             page = context.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=120000)
             page.wait_for_timeout(10000 if headed else 6500)
-            try_solve_human_check(page)
+            if page_looks_like_human_check(page.locator("body").inner_text(timeout=4000), page.title()):
+                return {}
             for label in ["Accept all cookies", "Accept all", "Accept Cookies", "Accept", "Allow all", "I agree"]:
                 try:
                     btn = page.get_by_role("button", name=label)
@@ -2482,7 +2109,8 @@ def fetch_web_with_python_playwright(url: str, headed: bool = False) -> dict:
                         break
                 except Exception:
                     continue
-            try_solve_human_check(page)
+            if page_looks_like_human_check(page.locator("body").inner_text(timeout=4000), page.title()):
+                return {}
             for _ in range(2):
                 try:
                     page.mouse.wheel(0, 2200)
@@ -2519,7 +2147,11 @@ def fetch_web_with_python_playwright(url: str, headed: bool = False) -> dict:
             normalized_body = html_meta.get("full_text", "") or html_text or body
             html_is_full = looks_like_full_article(title, normalized_body)
 
-            figure_paths, figure_items = capture_python_playwright_primary_figure(page, title or identifier_from_url(url))
+            figure_candidates = collect_html_figure_candidates(html_fragment, current_url)
+            figure_paths, figure_items = save_html_figure_urls(
+                figure_candidates, title or identifier_from_url(url),
+                referer=current_url, context=context,
+            )
             pdf_candidates = collect_python_playwright_pdf_candidates(page, current_url)
             html_pdf_url = normalize_whitespace(html_meta.get("pdf_url", "")) if html_meta else ""
             if html_pdf_url:
@@ -2736,7 +2368,6 @@ def fetch_web_with_playwright(url: str, headed: bool = False) -> dict:
             pdf_candidates = normalized_pdf_candidates(pdf_candidates + [html_pdf_url], current_url)
         pdf_url = pdf_candidates[0] if pdf_candidates else ""
         image_url = normalize_whitespace(html_meta.get("image_url", "")) or (((data or {}).get("images") or [""])[0] if isinstance((data or {}).get("images"), list) and (data or {}).get("images") else "")
-        figure_count = int((data or {}).get("figureCount", 0) or 0)
         figure_candidates = (data or {}).get("figures") or collect_html_figure_candidates(html_fragment, current_url)
         figure_candidates = [
             {
@@ -2755,21 +2386,9 @@ def fetch_web_with_playwright(url: str, headed: bool = False) -> dict:
             key=lambda item: (int(item.get("width", 0) or 0) * int(item.get("height", 0) or 0)),
             reverse=True,
         )
-        figure_paths, figure_items = save_html_figure_urls_with_playwright_context(
-            base,
-            figure_candidates,
-            title or identifier_from_url(url),
+        figure_paths, figure_items = save_html_figure_urls(
+            figure_candidates, title or identifier_from_url(url), referer=current_url,
         )
-        if not figure_paths:
-            figure_paths, figure_items = save_html_figure_urls(figure_candidates, title or identifier_from_url(url), referer=current_url)
-        if not figure_paths and (figure_candidates or figure_count):
-            screenshot_targets = figure_candidates or [{"index": idx, "source": "figure"} for idx in range(min(4, figure_count))]
-            if screenshot_targets and any((item.get("source") == "figure") or item.get("href") for item in screenshot_targets):
-                figure_paths, figure_items = capture_playwright_figures(base, title or identifier_from_url(url), screenshot_targets)
-            elif screenshot_targets and any(item.get("src") for item in screenshot_targets):
-                figure_paths, figure_items = capture_playwright_images(base, title or identifier_from_url(url), screenshot_targets)
-            else:
-                figure_paths, figure_items = capture_playwright_figures(base, title or identifier_from_url(url), screenshot_targets)
         downloaded_pdf = download_pdf_to_dir(pdf_url, "playwright", title) if pdf_url else ""
         html_is_full = looks_like_full_article(title, normalized_body)
         record = {
@@ -2817,8 +2436,6 @@ def fetch_web_with_playwright(url: str, headed: bool = False) -> dict:
         page_pdf_record = print_current_page_to_pdf(base, headed, title or identifier_from_url(url))
         if page_pdf_record.get("downloaded_pdf") and not record.get("downloaded_pdf"):
             record["downloaded_pdf"] = page_pdf_record["downloaded_pdf"]
-        if (not record.get("figure_paths")) and page_pdf_record.get("figure_paths"):
-            record["figure_paths"] = page_pdf_record.get("figure_paths", [])
         page_pdf_text = page_pdf_record.get("full_text", "") or ""
         pdf_quality = pdf_text_quality(page_pdf_text)
         html_quality = len(normalized_body) + 4000 * count_article_section_hits(normalized_body)
@@ -2831,8 +2448,6 @@ def fetch_web_with_playwright(url: str, headed: bool = False) -> dict:
             record["summary_mode"] = "基于全文/PDF文本提取"
             if page_pdf_record.get("downloaded_pdf") and not record.get("downloaded_pdf"):
                 record["downloaded_pdf"] = page_pdf_record["downloaded_pdf"]
-            if (not record.get("figure_paths")) and page_pdf_record.get("figure_paths"):
-                record["figure_paths"] = page_pdf_record.get("figure_paths", [])
         elif looks_like_full_article(title, normalized_body):
             record["summary_mode"] = "基于全文/网页正文"
         if html_is_full and record.get("summary_mode") != "基于全文/PDF文本提取":
@@ -2893,10 +2508,6 @@ def extract_pdf_text_from_bytes(data: bytes, temp_pdf_path: Path | None = None) 
     )
 
 
-def _paper_reader_mineru_cleanup_enabled() -> bool:
-    return _paper_reader_mineru_cleanup_enabled_impl()
-
-
 def fetch_pdf_url(url: str, referer: str = "") -> dict:
     data = fetch_url(
         url,
@@ -2950,7 +2561,8 @@ def fetch_pdf_url(url: str, referer: str = "") -> dict:
         record["figure_paths"] = extract_pdf_images(Path(saved_path), Path(saved_path).stem)
     if doi:
         try:
-            record = merge_records(record, fetch_doi(doi), prefer_new=False)
+            # Metadata enrichment must not restart the DOI -> PDF acquisition.
+            record = merge_records(record, fetch_crossref_by_doi(doi), prefer_new=False)
         except Exception:
             pass
         if text:
@@ -3236,195 +2848,6 @@ def _truncate_before_references(text: str, max_chars: int = 48000) -> str:
     if m and m.start() >= len(text) * 0.30:
         return text[:m.start()]
     return text[:max_chars]
-
-
-def build_materials_payload(record: dict, source: str, mode: str) -> dict:
-    links = source_links(record, source)
-
-    def _path_name(p: str) -> str:
-        """Return just the filename for a local filesystem path.
-
-        Windows paths with non-ASCII directory components (e.g. Chinese
-        non-ASCII characters in path components) cause mojibake when the Codex subprocess
-        reads the materials.json with the system's default ANSI/GBK encoding
-        on Chinese Windows instead of UTF-8.  Sending only the filename (which
-        is always ASCII for DOI-derived stems) avoids the encoding hazard while
-        still letting the LLM know which file is available.  URLs are passed
-        through unchanged.
-        """
-        if not p:
-            return ""
-        if p.startswith(("http://", "https://")):
-            return p
-        try:
-            return Path(p).name
-        except Exception:
-            return p
-
-    return {
-        "source": source,
-        "mode": mode,
-        "metadata": {
-            "title": record.get("title", ""),
-            "authors": record.get("authors", []),
-            "journal": record.get("journal", ""),
-            "pmid": record.get("pmid", ""),
-            "doi": record.get("doi", ""),
-            "pubmed_url": record.get("pubmed_url", ""),
-            "doi_url": record.get("doi_url", ""),
-            "summary_mode": record.get("summary_mode", ""),
-            "keywords": record.get("keywords", []),
-            "affiliations": record.get("affiliations", []),
-            "image_url": record.get("image_url", ""),
-            "full_text_links": record.get("full_text_links", []),
-            "full_text_status": record.get("full_text_status", ""),
-            # Only send filenames, not full paths — prevents mojibake when
-            # Codex reads materials.json with a non-UTF-8 system encoding.
-            "downloaded_pdf": _path_name(record.get("downloaded_pdf", "")),
-            "figure_items": record.get("figure_items", []),
-            "figure_paths": [_path_name(p) for p in (record.get("figure_paths") or [])],
-            "web_url": links["web_url"],
-            "pdf_path": _path_name(links["pdf_path"]),
-        },
-        "abstract": record.get("abstract", ""),
-        "full_text_excerpt": _truncate_before_references(record.get("full_text", "") or ""),
-    }
-
-
-
-WORKSPACE_ROOT = Path(os.getenv("CODEX_WORKSPACE_ROOT") or os.getcwd()).resolve()
-
-def find_codex_cli() -> str | None:
-    candidates: list[str] = []
-    for name in ("codex.exe", "codex", "codex.cmd"):
-        path = shutil.which(name)
-        if path and path not in candidates:
-            candidates.append(path)
-    for path in candidates:
-        try:
-            result = subprocess.run(
-                [path, "--version"],
-                capture_output=True,
-                text=False,
-                timeout=15,
-            )
-        except Exception:
-            continue
-        if result.returncode == 0:
-            return path
-    return None
-
-
-def run_codex_prompt(prompt: str, cwd: Path, tmp_dir: Path, timeout: int = 240):
-    codex_cmd = find_codex_cli()
-    if not codex_cmd:
-        return None
-    try:
-        result = subprocess.run(
-            [
-                codex_cmd,
-                "exec",
-                "--skip-git-repo-check",
-                "--full-auto",
-                "-C",
-                str(cwd),
-            ],
-            input=prompt.encode("utf-8"),
-            capture_output=True,
-            text=False,
-            timeout=timeout,
-        )
-        return subprocess.CompletedProcess(
-            result.args,
-            result.returncode,
-            stdout=decode_text_blob(result.stdout or b""),
-            stderr=decode_text_blob(result.stderr or b""),
-        )
-    except subprocess.TimeoutExpired:
-        print(
-            f"[paper-reader] Codex note generation timed out after {timeout}s; falling back.",
-            file=sys.stderr,
-        )
-        return None
-    except Exception:
-        return None
-
-
-def generate_sections_with_llm(record: dict, source: str, mode: str) -> dict | None:
-    """Direct LLM API fallback when Codex CLI is not available or fails.
-
-    Uses the configured LLM (llm.api_key / llm.base_url / llm.model from
-    user-config.json) to generate structured Chinese note sections.  Returns
-    None if openai is not installed, no API key is configured, or the call
-    fails for any reason.
-    """
-    try:
-        import openai as _openai
-    except ImportError:
-        return None
-
-    try:
-        cfg = llm_config()
-    except Exception:
-        return None
-
-    api_key = str(cfg.get("api_key") or "").strip()
-    if not api_key:
-        return None
-
-    base_url = str(cfg.get("base_url") or "").strip() or None
-    model = str(cfg.get("model") or "gpt-4o-mini").strip() or "gpt-4o-mini"
-
-    materials = build_materials_payload(record, source, mode)
-    # Truncate full_text_excerpt to ~8000 chars to stay inside token budget
-    excerpt = materials.get("full_text_excerpt", "")
-    if len(excerpt) > 8000:
-        materials = dict(materials)
-        materials["full_text_excerpt"] = excerpt[:8000] + "\n[... 截断以节省 token ...]"
-
-    materials_str = json.dumps(materials, ensure_ascii=False, indent=2)
-
-    mode_hint = {
-        "standard": "生成一份适合 Obsidian 论文笔记的中文研究记录，厚一点、具体一点，不要摘要腔。",
-        "quick": "生成一份简洁但仍有判断力的中文速览笔记，明确告诉我这篇文章值不值得细读。",
-        "critical": "生成一份中文批判性笔记，重点写证据边界、方法假设、替代解释和外推风险。",
-    }.get(mode, "生成一份适合 Obsidian 论文笔记的中文研究记录。")
-
-    prompt = (
-        "你是在为 Obsidian 里的论文笔记生成结构化中文内容。\n"
-        f"{mode_hint}\n\n"
-        "硬性要求：\n"
-        "1. 先看 summary_mode，再决定证据层级：全文级材料按全文写；摘要/元数据级别必须保守。\n"
-        "2. 优先使用材料中的 abstract、full_text_excerpt、figure_items，不要只看标题。\n"
-        "3. 全文尽量用中文重述，不要直接复制英文原句；专有名词、基因名、物种名、方法名可保留英文。\n"
-        "4. 任何字段都不要写模板占位句，如\"与题目相关的核心科学问题\"\"当前主要基于自动提取结果\"这类空话。\n"
-        "5. research_question 必须是一个明确的问题句，不是标题的复述，结尾要像问题。\n"
-        "6. background_context 解释\"为什么这个问题值得研究\"，不要只复述题目。\n"
-        "7. main_findings 最多 5 条，每条单独占一行，优先写具体结果、机制、数据。\n"
-        "8. related_concepts 格式：每个概念单独一行，格式严格为 - [[概念名]]；概念名必须使用英文（基因名、物种学名、学科术语均保持英文），不要使用通用 MeSH 词如 Animals、Humans、Methods、Cells 等。\n"
-        "9. 不要编造材料里没有的事实；不确定就明确写\"不足以确认\"。\n"
-        "10. 只输出一个 JSON 对象，不要代码围栏，键必须严格是：\n"
-        "paper_topic, one_sentence_summary, background_context, research_question, data_materials, "
-        "core_methods, main_findings, figure_takeaways, strengths, limitations, critical_analysis, "
-        "related_concepts, quick_reference, notes\n\n"
-        f"以下是论文材料（JSON 格式）：\n\n{materials_str}"
-    )
-
-    try:
-        client = _openai.OpenAI(api_key=api_key, base_url=base_url)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=4096,
-            timeout=120,
-        )
-        raw = (response.choices[0].message.content or "").strip()
-        if not raw:
-            return None
-        return parse_sections_output(raw)
-    except Exception:
-        return None
 
 
 # Generic PubMed MeSH terms that add no analytical value as Obsidian concept
@@ -3725,11 +3148,12 @@ def fetch_doi(doi: str) -> dict:
     elsevier_meta = {}
     url = f"https://doi.org/{quote(doi, safe='/')}"
     raw = ""
+    page_url = url
     try:
-        raw = fetch_url(url).decode("utf-8", errors="replace")
+        page_url, raw = fetch_html_page(url)
     except Exception:
         pass
-    meta = parse_html_metadata(url, raw) if raw else {
+    meta = parse_html_metadata(page_url, raw) if raw else {
         "source_kind": "doi",
         "title": "",
         "authors": [],
@@ -3745,6 +3169,17 @@ def fetch_doi(doi: str) -> dict:
         "summary_mode": "基于 DOI 元数据",
         "image_url": "",
     }
+    if meta.get("pdf_url") and not meta.get("downloaded_pdf"):
+        try:
+            publisher_figures = {key: meta[key] for key in ("figure_paths", "figure_items", "image_url") if meta.get(key)} if meta.get("figure_paths") else {}
+            meta = merge_fulltext_record(meta, fetch_pdf_url(meta["pdf_url"], referer=page_url))
+            meta.update(publisher_figures)
+        except Exception as exc:
+            meta.setdefault("acquisition_diagnostics", []).append({
+                "component": "pdf", "status": "failed",
+                "error_code": "publisher_pdf_download_failed",
+                "message": type(exc).__name__,
+            })
     if is_elsevier_doi(doi):
         try:
             elsevier_meta = fetch_elsevier_article(doi)
@@ -3873,43 +3308,6 @@ def fetch_doi(doi: str) -> dict:
         meta["full_text_status"] = elsevier_meta.get("full_text_status", "") or "elsevier_api"
     return meta
 
-
-def generate_sections_with_codex(record: dict, source: str, mode: str) -> dict | None:
-    materials = build_materials_payload(record, source, mode)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="paper_reader_", dir=str(WORKSPACE_ROOT)))
-    material_path = tmp_dir / "materials.json"
-    material_path.write_text(json.dumps(materials, ensure_ascii=False, indent=2), encoding="utf-8")
-    result = run_codex_prompt(build_generation_prompt(materials, mode), WORKSPACE_ROOT, tmp_dir)
-    if result is None:
-        # Codex CLI not installed or not found — let the caller try the
-        # direct LLM API path (generate_sections_with_llm) instead.
-        import shutil as _shutil
-        _shutil.rmtree(tmp_dir, ignore_errors=True)
-        return None
-    draft = None
-    if result.returncode == 0:
-        raw = (result.stdout or "").strip()
-        draft = parse_sections_output(raw)
-    if not draft:
-        draft = build_fallback_sections(record, mode)
-    else:
-        draft = {key: sanitize_model_text(draft.get(key, "")) for key in SECTION_KEYS}
-    if not needs_chinese_rewrite(draft):
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return draft
-    draft_path = tmp_dir / "draft.json"
-    draft_path.write_text(json.dumps(draft, ensure_ascii=False, indent=2), encoding="utf-8")
-    rewrite = run_codex_prompt(build_rewrite_prompt(materials, draft, mode), WORKSPACE_ROOT, tmp_dir)
-    if rewrite is not None and rewrite.returncode == 0:
-        rewritten = parse_sections_output((rewrite.stdout or "").strip())
-        if rewritten:
-            rewritten = {key: sanitize_model_text(rewritten.get(key, "")) for key in SECTION_KEYS}
-            if not needs_chinese_rewrite(rewritten):
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                return rewritten
-    repaired = {key: sanitize_model_text(draft.get(key, "")) for key in SECTION_KEYS}
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    return repaired
 
 def choose_note_title(record: dict, source: str) -> str:
     if record.get("title"):
@@ -4278,59 +3676,6 @@ def page_looks_like_human_check(text: str, title: str = "") -> bool:
     return any(marker in hay for marker in markers)
 
 
-def try_solve_human_check(page) -> bool:
-    solved = False
-    for _ in range(3):
-        try:
-            body_text = normalize_whitespace(page.locator("body").inner_text(timeout=4000))
-        except Exception:
-            body_text = ""
-        try:
-            title = page.title()
-        except Exception:
-            title = ""
-        if not page_looks_like_human_check(body_text, title):
-            return solved
-        clicked = False
-        try:
-            frame_els = page.locator("iframe")
-            count = min(frame_els.count(), 6)
-        except Exception:
-            count = 0
-        for idx in range(count):
-            try:
-                el = frame_els.nth(idx)
-                src = (el.get_attribute("src", timeout=1000) or "").lower()
-                frame_title = (el.get_attribute("title", timeout=1000) or "").lower()
-                if not any(token in (src + " " + frame_title) for token in ["cloudflare", "challenge", "turnstile"]):
-                    continue
-                box = el.bounding_box()
-                if not box:
-                    continue
-                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                page.wait_for_timeout(2500)
-                clicked = True
-                solved = True
-                break
-            except Exception:
-                continue
-        if not clicked:
-            try:
-                labels = page.locator("label, input[type=checkbox], [role=checkbox]")
-                count = min(labels.count(), 4)
-                for idx in range(count):
-                    box = labels.nth(idx).bounding_box()
-                    if not box:
-                        continue
-                    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                    page.wait_for_timeout(2500)
-                    clicked = True
-                    solved = True
-                    break
-            except Exception:
-                pass
-        page.wait_for_timeout(2500)
-    return solved
 
 
 def _render_one_figure(item: dict, note_path: Path) -> str:
@@ -4486,6 +3831,7 @@ def ensure_named_pdf_path(pdf_path_raw: str, title: str, doi: str) -> str:
 
 def normalize_note_record_for_output(record: dict) -> dict:
     normalized = dict(record)
+    acquisition_diagnostics = list(normalized.get("acquisition_diagnostics") or [])
     doi = parse_doi_candidate(normalize_whitespace(str(normalized.get("doi", "") or "")))
     preprint_mode = is_preprint_record(normalized)
 
@@ -4549,6 +3895,14 @@ def normalize_note_record_for_output(record: dict) -> dict:
     if downloaded_pdf:
         valid_pdf = _is_valid_pdf_path(downloaded_pdf)
         if not valid_pdf:
+            acquisition_diagnostics.append(
+                {
+                    "component": "pdf",
+                    "status": "failed",
+                    "error_code": "invalid_downloaded_pdf",
+                    "message": "Downloaded PDF failed structural or anti-bot-page validation",
+                }
+            )
             normalized["downloaded_pdf"] = ""
             if normalize_whitespace(str(normalized.get("publisher_pdf", "") or "")) == downloaded_pdf:
                 normalized["publisher_pdf"] = ""
@@ -4559,6 +3913,14 @@ def normalize_note_record_for_output(record: dict) -> dict:
     for key in ["publisher_pdf", "pdf_path", "local_pdf"]:
         raw = normalize_whitespace(str(normalized.get(key, "") or ""))
         if raw and not _is_valid_pdf_path(raw):
+            acquisition_diagnostics.append(
+                {
+                    "component": "pdf",
+                    "status": "failed",
+                    "error_code": f"invalid_{key}",
+                    "message": "PDF candidate failed structural validation",
+                }
+            )
             normalized[key] = ""
 
     authors = normalized.get("authors", [])
@@ -4641,6 +4003,16 @@ def normalize_note_record_for_output(record: dict) -> dict:
     elif isinstance(figure_paths, (tuple, set)):
         figure_paths = list(figure_paths)
     normalized["figure_paths"] = [item for item in unique_keep_order([str(item) for item in figure_paths]) if item]
+    if normalized.get("figure_items") and not normalized["figure_paths"]:
+        acquisition_diagnostics.append(
+            {
+                "component": "figure",
+                "status": "failed",
+                "error_code": "no_valid_figure_file",
+                "message": "Figure metadata existed but no validated image file was retained",
+            }
+        )
+    normalized["acquisition_diagnostics"] = acquisition_diagnostics
     normalized["authors"] = unique_keep_order(authors)[:12]
     normalized.setdefault("year", "")
     return normalized
@@ -4649,186 +4021,6 @@ def normalize_note_record_for_output(record: dict) -> dict:
 # Boilerplate phrases that indicate Codex wrote acquisition-pipeline info
 # instead of the paper's own data/materials.
 
-
-
-def save_note(record: dict, source: str, mode: str, created: str) -> Path:
-    record = normalize_note_record_for_output(record)
-    title = choose_note_title(record, source)
-    identifier = record.get("pmid") or record.get("doi") or created
-    identifier = safe_filename(str(identifier).replace("/", "_"))
-    note_name = f"{identifier} - {safe_filename(title, maxlen=180)}.md"
-    out_path = paper_notes_dir() / "_inbox" / note_name
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    doi = parse_doi_candidate(normalize_whitespace(str(record.get("doi", "") or "")))
-    candidate_paths = [out_path]
-    if doi:
-        for extra_path in sorted((paper_notes_dir() / "_inbox").glob("*.md")):
-            if extra_path == out_path:
-                continue
-            frontmatter = load_note_frontmatter(extra_path)
-            if parse_doi_candidate(normalize_whitespace(str(frontmatter.get("doi", "") or ""))) == doi:
-                candidate_paths.append(extra_path)
-    record = merge_existing_note_resources(record, candidate_paths)
-    record = recover_existing_asset_paths(record)
-    record = normalize_note_record_for_output(record)
-
-    sections_raw = generate_sections_with_codex(record, source, mode)
-    if sections_raw is None:
-        sections_raw = generate_sections_with_llm(record, source, mode)
-    if sections_raw is None:
-        print(
-            "[paper-reader] ⚠️  LLM 不可用：Codex CLI 未找到且 llm.api_key 未配置。\n"
-            "  笔记内容将退化为原始摘要（无结构化分析）。\n"
-            "  解决方法：在 _shared/user-config.local.json 中填写 llm.api_key，\n"
-            "  或登录 Codex CLI（codex --version 可用）后重新生成。",
-            file=__import__("sys").stderr,
-        )
-        sections_raw = build_fallback_sections(record, mode)
-    sections_raw = _repair_english_fields(sections_raw, record)
-    if needs_chinese_rewrite(sections_raw):
-        raise RuntimeError(
-            "paper-reader generation failed the final quality gate; "
-            "refusing to overwrite the note with generic or placeholder content"
-        )
-    sections = {key: render_note_section_text(key, sections_raw.get(key, "")) for key in SECTION_KEYS}
-    authors = record.get("authors", [])
-    if isinstance(authors, str):
-        authors = [item.strip() for item in authors.split(",") if item.strip()]
-    authors = unique_keep_order(clean_author_candidates(list(authors) if isinstance(authors, (list, tuple, set)) else [str(authors)]))
-    if len(authors) > 12:
-        authors = authors[:12]
-
-    tags = ["paper-note", "paper-reader", mode]
-    if record.get("source_kind"):
-        tags.append(record["source_kind"])
-    links = source_links(record, source)
-    pubmed_link = format_markdown_link("PubMed", links["pubmed_url"])
-    doi_link = format_markdown_link("DOI", links["doi_url"])
-    web_link = format_markdown_link("Web", links["web_url"])
-    pdf_link = format_markdown_link("PDF", links["pdf_path"])
-
-    def _yaml_path(val) -> str:
-        """Normalise a filesystem path for YAML double-quoted strings.
-
-        Backslashes in YAML double-quoted scalars are escape characters — a raw
-        Windows path like C:\\Vault\\... triggers invalid escape sequences
-        (\O, \A, etc.) that some YAML parsers reject.  Converting to forward
-        slashes is universally safe and still accepted by Windows APIs.
-        """
-        raw = normalize_whitespace(str(val or ""))
-        if not raw:
-            return ""
-        path = Path(raw)
-        try:
-            vault_rel = path.resolve().relative_to(obsidian_vault_path().resolve())
-            return vault_rel.as_posix()
-        except Exception:
-            return raw.replace("\\", "/")
-
-    frontmatter_rows = [
-        "---",
-        f'title: "{title.replace(chr(34), chr(39))}"',
-        f"authors: {json.dumps(authors, ensure_ascii=False)}",
-        f"year: {str(record.get('year') or created[:4])}",
-        f'tags: [{", ".join(tags)}]',
-        f'journal: "{(record.get("journal", "") or "").replace(chr(34), chr(39))}"',
-        f'pmid: "{record.get("pmid", "")}"',
-        f'doi: "{record.get("doi", "")}"',
-        f'pubmed_url: "{links["pubmed_url"]}"',
-        f'doi_url: "{links["doi_url"] or links["web_url"]}"',
-        f'web_url: "{links["web_url"]}"',
-        f'local_pdf: "{_yaml_path(links["pdf_path"])}"',
-        f'pdf_path: "{_yaml_path(links["pdf_path"])}"',
-        f'downloaded_pdf: "{_yaml_path(normalize_whitespace(record.get("downloaded_pdf", "")))}"',
-        f'acquisition_path: "{_yaml_path(normalize_whitespace(record.get("acquisition_path", "")))}"',
-        f'summary_mode: "{record.get("summary_mode", "")}"',
-        f'analysis_mode: "{mode}"',
-        f'date: "{created}"',
-        "---",
-    ]
-    frontmatter = chr(10).join(frontmatter_rows)
-    metadata_table = build_metadata_table(
-        [
-            ("Authors", ", ".join(authors)),
-            ("Journal", record.get("journal", "") or ""),
-            ("Year", str(record.get("year") or created[:4])),
-            ("PMID", record.get("pmid", "") or ""),
-            ("DOI", record.get("doi", "") or ""),
-            ("Source kind", record.get("source_kind", "") or ""),
-            ("PubMed", pubmed_link),
-            ("DOI page", doi_link or web_link),
-            ("Web page", web_link),
-            ("Local PDF", pdf_link),
-            ("Acquisition path", record.get("acquisition_path", "") or ""),
-            ("Affiliations", "; ".join(record.get("affiliations", []))),
-        ]
-    )
-    sources_list = build_sources_list(
-        [
-            ("PubMed", pubmed_link),
-            ("DOI", doi_link),
-            ("Web", web_link),
-            ("Local PDF", pdf_link),
-        ]
-    )
-
-    template = (SCRIPT_DIR / "assets" / "paper-note-template.md").read_text(encoding="utf-8")
-    content = template.format(
-        frontmatter=frontmatter,
-        title=title.replace('"', "'"),
-        authors=json.dumps(authors, ensure_ascii=False),
-        year=str(record.get("year") or created[:4]),
-        journal=(record.get("journal", "") or "").replace('"', "'"),
-        metadata_table=metadata_table,
-        sources_list=sources_list,
-        pmid=record.get("pmid", ""),
-        doi=record.get("doi", ""),
-        pubmed_url=pubmed_link,
-        doi_url=doi_link or web_link,
-        web_url=web_link,
-        local_pdf=pdf_link,
-        tags=", ".join(tags),
-        zotero_path="",
-        summary_mode=record.get("summary_mode", ""),
-        analysis_mode=mode,
-        date=created,
-        authors_text=", ".join(authors),
-        affiliations="; ".join(record.get("affiliations", [])),
-        paper_topic=sections.get("paper_topic", ""),
-        one_sentence_summary=sections.get("one_sentence_summary", ""),
-        background_context=sections.get("background_context", ""),
-        research_question=sections.get("research_question", ""),
-        data_materials=sections.get("data_materials", ""),
-        core_methods=sections.get("core_methods", ""),
-        main_findings=sections.get("main_findings", ""),
-        figure_takeaways=sections.get("figure_takeaways", ""),
-        strengths=sections.get("strengths", ""),
-        limitations=sections.get("limitations", ""),
-        critical_analysis=sections.get("critical_analysis", ""),
-        related_concepts=sections.get("related_concepts", ""),
-        quick_reference=sections.get("quick_reference", ""),
-        notes=sections.get("notes", ""),
-        figures=build_figures_section(record, out_path, sections.get("figure_takeaways", "")),
-    )
-    out_path.write_text(content, encoding="utf-8-sig")
-    if _paper_reader_mineru_cleanup_enabled():
-        try:
-            cleanup_summary = cleanup_mineru_non_markdown(
-                record.get("mineru_output_dir", ""),
-                keep_markdown=True,
-                apply=True,
-                allowed_roots=[
-                    (PDF_SAVE_DIR / "mineru") if PDF_SAVE_DIR else None,
-                    pdf_picture_root_dir() / "mineru",
-                    Path(tempfile.gettempdir()),
-                ],
-                max_listed_paths=0,
-            )
-            if cleanup_summary.removed_files or cleanup_summary.errors:
-                print(f"[paper-reader] {format_cleanup_summary(cleanup_summary)}", file=sys.stderr)
-        except Exception:
-            pass
-    return out_path
 
 
 def main() -> int:
@@ -4852,6 +4044,16 @@ def main() -> int:
              "is still attempted; only publisher-side browser steps are skipped. "
              "Use this in automated pipelines where Chromium may not be installed.",
     )
+    parser.add_argument(
+        "--prepare-note-job",
+        default="",
+        help="Acquire/extract evidence and write a resumable note job instead of generating a note.",
+    )
+    parser.add_argument(
+        "--run-manifest",
+        default="",
+        help="Optional daily-papers run manifest used to update a must-read obligation.",
+    )
     args = parser.parse_args()
 
     global PREFER_VISIBLE_BROWSER, SKIP_PLAYWRIGHT, PDF_SAVE_DIR
@@ -4870,16 +4072,25 @@ def main() -> int:
             record = resolve_source(args.source)
     else:
         record = resolve_source(args.source)
-    note_path = save_note(record, args.source, args.mode, created)
-    GEN_PAPER_MOC.main()
-
-    result = {
-        "source": args.source,
-        "mode": args.mode,
-        "summary_mode": record.get("summary_mode", ""),
-        "note_path": str(note_path),
-        "title": choose_note_title(record, args.source),
-    }
+    # PMC and cached/local acquisition paths must use the same PDF text gate.
+    record = upgrade_record_with_mineru_text(record)
+    record = normalize_note_record_for_output(record)
+    if args.prepare_note_job:
+        job_dir = Path(args.prepare_note_job)
+    else:
+        job_dir = (
+            pdf_picture_root_dir()
+            / "note-jobs"
+            / f"{safe_component(stable_paper_id(record))}-{created}"
+        )
+    result = prepare_note_job(
+        record,
+        args.source,
+        args.mode,
+        created,
+        job_dir,
+        run_manifest=args.run_manifest or None,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

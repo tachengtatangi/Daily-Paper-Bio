@@ -12,7 +12,9 @@ The returned dict keys are compatible with run_reader.py's merge_fulltext_record
     full_text        str
     downloaded_pdf   str    path to saved PDF (or "" if not saved)
     figure_paths     list[str]
-    figure_items     list[dict]  [{"path": str, "caption": str}]
+    figure_items     list[dict]  verified figures with source provenance
+    figure_candidates list[dict] unverified PDF image candidates (never evidence)
+    pdf_provenance   dict        parsed PDF hash/page/acquisition metadata
     summary_mode     str
     acquisition_path str
     paywall          bool
@@ -28,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import os
 import re
 import socket
@@ -38,8 +39,6 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote, urlparse
-
-from pypdf import PdfReader
 
 from publisher_rules import (
     DOI_PREFIX_SLUG,
@@ -55,25 +54,35 @@ from publisher_rules import (
 
 
 from browser_runtime import (
-    _chrome_process_running,
-    _copy_chrome_cookies,
     _existing_cdp_url,
-    _find_chrome,
-    _find_free_port,
-    _wait_for_cdp,
 )
 from html_figures import (
+    downloaded_figure_record as _downloaded_figure_record,
     _extract_html_fig_candidates,
     _extract_wiley_html_text,
     _figure_source_candidates,
     _html_abs_url,
+    _is_explicit_html_figure_one_candidate,
     _score_html_figure_candidate,
 )
 from pdf_tools import (
     _extract_text_from_pdf_bytes,
+    extract_figure_candidate_from_pdf_bytes,
     extract_fig1_from_pdf_bytes,
     extract_fig1_from_pdf_path,
 )
+from reader_pdf_text import validate_pdf_bytes, validate_pdf_path
+
+
+def _elsevier_curl_config(api_key: str, accept: str, url: str, timeout: int) -> bytes:
+    def quoted(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        f'silent\nshow-error\nmax-time = {int(timeout)}\nlocation\n'
+        f'header = "X-ELS-APIKey: {quoted(api_key)}"\n'
+        f'header = "Accept: {quoted(accept)}"\n'
+        f'url = "{quoted(url)}"\n'
+    ).encode("utf-8")
 # ── publisher domain map (for article-page detection) ─────────────────────────
 _PUBLISHER_DOMAIN_MAP = PUBLISHER_DOMAIN_MAP
 _DOI_PREFIX_SLUG = DOI_PREFIX_SLUG
@@ -738,8 +747,10 @@ def _fetch_biorxiv_direct(url: str) -> dict:
 
     empty: dict = {
         "full_text": "", "downloaded_pdf": "", "figure_paths": [],
-        "figure_items": [], "summary_mode": "", "acquisition_path": "",
+        "figure_items": [], "figure_candidates": [],
+        "summary_mode": "", "acquisition_path": "",
         "paywall": False, "paywall_reason": "",
+        "pdf_sha256": "", "pdf_page_count": 0, "pdf_provenance": {},
     }
 
     # Resolve plain DOI 10.1101/... → canonical biorxiv abstract URL
@@ -765,8 +776,8 @@ def _fetch_biorxiv_direct(url: str) -> dict:
     except Exception:
         return empty
 
-    # Verify we actually got a PDF
-    if not pdf_bytes or not pdf_bytes[:8].lstrip().startswith(b"%PDF"):
+    pdf_validation = validate_pdf_bytes(pdf_bytes)
+    if not pdf_validation["valid"]:
         return empty
 
     text = _extract_text_from_pdf_bytes(pdf_bytes)
@@ -777,6 +788,13 @@ def _fetch_biorxiv_direct(url: str) -> dict:
     result["full_text"]        = text[:60_000]
     result["summary_mode"]     = "基于全文/PDF文本提取（直接HTTP）"
     result["acquisition_path"] = f"bioRxiv/medRxiv direct HTTP: {pdf_url}"
+    result["pdf_sha256"] = pdf_validation["sha256"]
+    result["pdf_page_count"] = pdf_validation["page_count"]
+    result["pdf_provenance"] = {
+        **pdf_validation,
+        "source_url": pdf_url,
+        "acquisition_method": "biorxiv_direct_http",
+    }
     return result
 
 
@@ -790,17 +808,17 @@ def _elsevier_fetch_xml_via_curl(doi: str, api_key: str,
     """
     api_url = (
         f"https://api.elsevier.com/content/article/doi/{quote(doi, safe='/')}"
-        f"?apiKey={quote(api_key, safe='')}&httpAccept=text/xml&view=FULL"
+        "?httpAccept=text/xml&view=FULL"
     )
     env = {**os.environ,
            "https_proxy": os.environ.get("https_proxy", ""),
            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY", "")}
     try:
         result = subprocess.run(
-            ["curl", "-s", "--max-time", str(timeout),
-             "-H", f"X-ELS-APIKey: {api_key}",
-             "-H", "Accept: application/xml,text/xml;q=0.9,*/*;q=0.8",
-             api_url],
+            ["curl", "--config", "-"],
+            input=_elsevier_curl_config(
+                api_key, "application/xml,text/xml;q=0.9,*/*;q=0.8", api_url, timeout
+            ),
             capture_output=True,
             env=env,
             timeout=timeout + 10,
@@ -822,28 +840,20 @@ def _elsevier_fetch_pdf_via_curl(
     """Download an entitled Elsevier PDF through Article Retrieval API."""
     api_url = (
         f"https://api.elsevier.com/content/article/doi/{quote(doi, safe='/')}"
-        f"?apiKey={quote(api_key, safe='')}&httpAccept=application/pdf&view=FULL"
+        "?httpAccept=application/pdf&view=FULL"
     )
     try:
         completed = subprocess.run(
-            [
-                "curl", "-L", "-sS", "--max-time", str(timeout),
-                "-H", f"X-ELS-APIKey: {api_key}",
-                "-H", "Accept: application/pdf",
-                api_url,
-            ],
+            ["curl", "--config", "-"],
+            input=_elsevier_curl_config(api_key, "application/pdf", api_url, timeout),
             capture_output=True,
             timeout=timeout + 10,
         )
         payload = completed.stdout or b""
-        try:
-            page_count = len(PdfReader(io.BytesIO(payload), strict=False).pages)
-        except Exception:
-            page_count = 0
+        pdf_validation = validate_pdf_bytes(payload)
         if (
             completed.returncode != 0
-            or not payload[:8].lstrip().startswith(b"%PDF")
-            or page_count < 2
+            or not pdf_validation["valid"]
         ):
             return ""
         save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1022,15 +1032,11 @@ async def _run_patchright_pipeline(
     text and Fig1.  Returns result dict.
 
     Browser strategy (priority order):
-      1. Existing CDP Chrome (PAPER_READER_CDP_URL / ports 9222-9240)
-         → attaches to user's running Chrome; all session cookies available.
-      2. patchright launch_persistent_context  ← NEW DEFAULT
-         → patchright launches its own Chromium with full fingerprint patches;
-           navigator.webdriver is hidden, headless markers removed.
-         → Cloudflare Turnstile passes automatically (~15s first visit,
-           ~5s on repeats because cf_clearance is stored in the profile).
-         → Profile is keyed by publisher slug so each site accumulates its own
-           clearance cookies independently.
+      1. Connect to an explicitly configured/running CDP endpoint and reuse
+         that browser context. No personal Chrome profile is copied.
+      2. Launch a dedicated visible persistent Patchright profile keyed by
+         publisher. Site cookies can survive across runs, but CAPTCHA may
+         still require manual action and may recur.
     """
     from patchright.async_api import async_playwright  # lazy import
 
@@ -1039,10 +1045,14 @@ async def _run_patchright_pipeline(
         "downloaded_pdf": "",
         "figure_paths": [],
         "figure_items": [],
+        "figure_candidates": [],
         "summary_mode": "",
         "acquisition_path": "",
         "paywall": False,
         "paywall_reason": "",
+        "pdf_sha256": "",
+        "pdf_page_count": 0,
+        "pdf_provenance": {},
     }
 
     known_domains = _auto_known_domains(article_url)
@@ -1072,11 +1082,11 @@ async def _run_patchright_pipeline(
                     if _ok:
                         _html_fig1_saved = True
                         result["figure_paths"] = [_saved]
-                        result["figure_items"] = [{
-                            "path":       _saved,
-                            "caption":    _caption,
-                            "source_url": _source_url,
-                        }]
+                        result["figure_items"] = [_downloaded_figure_record(
+                            _saved, _source_url, caption=_caption or "Figure 1",
+                            label="Figure 1", source="wiley_html",
+                            identity_status="verified_figure_1",
+                        )]
                         if _wiley_text:
                             result["full_text"] = _wiley_text
                             result["summary_mode"] = "基于 Wiley HTML 全文/网页正文"
@@ -1104,17 +1114,18 @@ async def _run_patchright_pipeline(
                     tempfile.gettempdir(),
                     f"pdf_fetcher_pw_{_slug}",
                 )
+                _profile_existed = os.path.isdir(_profile_dir)
                 os.makedirs(_profile_dir, exist_ok=True)
                 result["cookie_source"] = (
                     "patchright_persistent_profile"
-                    if os.path.isdir(_profile_dir) else
+                    if _profile_existed else
                     "patchright_new_profile"
                 )
 
                 context = await asyncio.wait_for(
                     pw.chromium.launch_persistent_context(
                         _profile_dir,
-                        headless=False,       # visible window; Cloudflare JS checks pass
+                        headless=False,       # visible for legitimate login/manual verification
                         no_viewport=True,
                         args=[
                             "--lang=en-US,en",
@@ -1135,11 +1146,11 @@ async def _run_patchright_pipeline(
                     if _ok:
                         _html_fig1_saved = True
                         result["figure_paths"] = [_saved]
-                        result["figure_items"] = [{
-                            "path":       _saved,
-                            "caption":    _caption,
-                            "source_url": _source_url,
-                        }]
+                        result["figure_items"] = [_downloaded_figure_record(
+                            _saved, _source_url, caption=_caption or "Figure 1",
+                            label="Figure 1", source="wiley_html",
+                            identity_status="verified_figure_1",
+                        )]
                         if _wiley_text:
                             result["full_text"] = _wiley_text
                             result["summary_mode"] = "基于 Wiley HTML 全文/网页正文"
@@ -1227,17 +1238,20 @@ async def _run_patchright_pipeline(
                     _deduped_fig_cands.append(_cand)
                 _fig_cands = _deduped_fig_cands
                 for _fig_cand in _fig_cands[:4]:
+                    if not _is_explicit_html_figure_one_candidate(_fig_cand):
+                        continue
                     _ok, _saved, _source_url = await _try_download_html_fig1(
                         page, context, _fig_cand, real_url, fig_save_path
                     )
                     if _ok:
                         _html_fig1_saved = True
                         result["figure_paths"] = [_saved]
-                        result["figure_items"] = [{
-                            "path":       _saved,
-                            "caption":    _fig_cand.get("caption", "Figure 1"),
-                            "source_url": _source_url,
-                        }]
+                        result["figure_items"] = [_downloaded_figure_record(
+                            _saved, _source_url,
+                            caption=_fig_cand.get("caption", "Figure 1"),
+                            label="Figure 1", source="publisher_html",
+                            identity_status="verified_figure_1",
+                        )]
                         break
 
             # ── Discover PDF / viewer URLs ────────────────────────────────────
@@ -1313,9 +1327,19 @@ async def _run_patchright_pipeline(
             result["paywall_reason"] = f"patchright error: {_outer_exc}"
         return result
 
-    if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
+    pdf_validation = validate_pdf_bytes(pdf_bytes)
+    if not pdf_validation["valid"]:
         result["paywall_reason"] = "Response is not a valid PDF"
         return result
+
+    result["pdf_sha256"] = pdf_validation["sha256"]
+    result["pdf_page_count"] = pdf_validation["page_count"]
+    result["pdf_provenance"] = {
+        **pdf_validation,
+        "source_url": pdf_url,
+        "page_url": real_url,
+        "acquisition_method": "patchright_pdf_download",
+    }
 
     # ── Save PDF ──────────────────────────────────────────────────────────────
     if pdf_save_path:
@@ -1340,10 +1364,16 @@ async def _run_patchright_pipeline(
     if fig_save_path and not _html_fig1_saved:
         try:
             fig_save_path.parent.mkdir(parents=True, exist_ok=True)
-            ok = extract_fig1_from_pdf_bytes(pdf_bytes, fig_save_path)
-            if ok:
+            figure = extract_figure_candidate_from_pdf_bytes(
+                pdf_bytes,
+                fig_save_path,
+                allow_unverified=True,
+            )
+            if figure.get("usable_as_evidence"):
                 result["figure_paths"] = [str(fig_save_path)]
-                result["figure_items"] = [{"path": str(fig_save_path), "caption": "Figure 1"}]
+                result["figure_items"] = [figure]
+            elif figure:
+                result["figure_candidates"] = [figure]
         except Exception:
             pass
 
@@ -1390,10 +1420,14 @@ def fetch_paper_pdf(
         "downloaded_pdf": "",
         "figure_paths": [],
         "figure_items": [],
+        "figure_candidates": [],
         "summary_mode": "",
         "acquisition_path": "",
         "paywall": False,
         "paywall_reason": "",
+        "pdf_sha256": "",
+        "pdf_page_count": 0,
+        "pdf_provenance": {},
     }
 
     # ── Resolve URL ───────────────────────────────────────────────────────────
@@ -1473,6 +1507,14 @@ def fetch_paper_pdf(
             )
             if saved_pdf:
                 result["downloaded_pdf"] = saved_pdf
+                pdf_validation = validate_pdf_path(saved_pdf)
+                result["pdf_sha256"] = pdf_validation.get("sha256", "")
+                result["pdf_page_count"] = pdf_validation.get("page_count", 0)
+                result["pdf_provenance"] = {
+                    **pdf_validation,
+                    "doi": doi_plain,
+                    "acquisition_method": "elsevier_article_retrieval_api",
+                }
                 result["summary_mode"] = "基于 Elsevier API 全文/XML + PDF"
                 result["acquisition_path"] = "Elsevier API(view=FULL XML + PDF)"
         if fig_save_path:
@@ -1481,11 +1523,14 @@ def fetch_paper_pdf(
             )
             if saved_fig:
                 result["figure_paths"] = [saved_fig]
-                result["figure_items"] = [{
-                    "path": saved_fig,
-                    "caption": "Figure 1",
-                    "source_url": fig_url,
-                }]
+                result["figure_items"] = [_downloaded_figure_record(
+                    saved_fig,
+                    fig_url,
+                    caption="Figure 1",
+                    label="Figure 1",
+                    source="elsevier_cdn",
+                    identity_status="verified_figure_1",
+                )]
         if result["downloaded_pdf"] and (not fig_save_path or result["figure_paths"]):
             return result
 
@@ -1511,6 +1556,12 @@ def fetch_paper_pdf(
     if patchright_result.get("figure_paths"):
         result["figure_paths"] = patchright_result["figure_paths"]
         result["figure_items"] = patchright_result["figure_items"]
+    if patchright_result.get("figure_candidates"):
+        result["figure_candidates"] = patchright_result["figure_candidates"]
+    if patchright_result.get("pdf_provenance"):
+        result["pdf_sha256"] = patchright_result.get("pdf_sha256", "")
+        result["pdf_page_count"] = patchright_result.get("pdf_page_count", 0)
+        result["pdf_provenance"] = patchright_result["pdf_provenance"]
     if patchright_result.get("paywall"):
         result["paywall"]        = patchright_result["paywall"]
         result["paywall_reason"] = patchright_result["paywall_reason"]

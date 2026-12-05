@@ -7,11 +7,6 @@ from pathlib import Path
 
 
 DEFAULT_CONFIG = {
-    "llm": {
-        "api_key": "",
-        "base_url": "",
-        "model": "gpt-4o-mini",
-    },
     "paths": {
         "obsidian_vault": "~/ObsidianVault",
         "paper_notes_folder": "PaperNotes",
@@ -34,6 +29,7 @@ DEFAULT_CONFIG = {
         "biorxiv_timeout": 30,
     },
     "daily_papers": {
+        "research_interests": [],
         "keywords": [],
         "keyword_variants": {},
         "negative_keywords": [],
@@ -52,7 +48,6 @@ DEFAULT_CONFIG = {
         "notes_parallelism": 3,
         "history_days_to_keep": 30,
         "update_profile_from_pdf_library": False,
-        "profile_boost_keywords": [],
     },
     "automation": {
         "auto_refresh_indexes": True,
@@ -268,15 +263,6 @@ def temp_file_path(filename: str) -> Path:
     return temp_dir() / filename
 
 
-# ── LLM config accessor ──────────────────────────────────────────────────────
-
-def llm_config() -> dict:
-    """Return the 'llm' section from user config, or empty dict."""
-    cfg = load_user_config()
-    llm = cfg.get("llm", {})
-    return llm if isinstance(llm, dict) else {}
-
-
 def ensure_vault_dirs() -> None:
     """Create all configured vault output directories if they don't exist yet.
 
@@ -301,35 +287,14 @@ def history_days_to_keep() -> int:
 
 
 def set_daily_papers_profile_fields(domain_boost_keywords: list[str]) -> bool:
-    """Write the auto-extracted profile boost keywords back to user-config.json.
-
-    Stored as ``profile_boost_keywords`` immediately after ``domain_boost_keywords``
-    so users can see what the library profile extracted.  These are read-only from
-    the user's perspective — they are overwritten each time the profile is rebuilt.
-    """
-    config_path = main_user_config_path()
-    if not config_path.exists():
-        return False
+    """Persist generated profile state outside public/user-owned configuration."""
     try:
-        with config_path.open("r", encoding="utf-8-sig") as f:
-            loaded = json.load(f)
-        if not isinstance(loaded, dict):
-            return False
-        daily = loaded.setdefault("daily_papers", {})
-        if not isinstance(daily, dict):
-            return False
-        ordered_daily: dict = {}
-        for key, value in daily.items():
-            if key in {"profile_keywords", "profile_domain_boost_keywords", "profile_boost_keywords"}:
-                continue  # drop old / stale fields
-            ordered_daily[key] = value
-            if key == "domain_boost_keywords":
-                ordered_daily["profile_boost_keywords"] = list(domain_boost_keywords or [])
-        if "profile_boost_keywords" not in ordered_daily:
-            ordered_daily["profile_boost_keywords"] = list(domain_boost_keywords or [])
-        loaded["daily_papers"] = ordered_daily
-        config_path.write_text(json.dumps(loaded, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        load_user_config.cache_clear()
+        from workflow_state import atomic_write_json
+
+        atomic_write_json(
+            temp_file_path("daily-papers-profile-runtime.json"),
+            {"schema_version": 1, "profile_boost_keywords": list(domain_boost_keywords or [])},
+        )
         return True
     except Exception:
         return False

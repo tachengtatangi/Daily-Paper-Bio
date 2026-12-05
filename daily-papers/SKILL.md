@@ -1,64 +1,119 @@
 ---
 name: daily-papers
-description: |
-  生物方向每日论文推荐总入口。用户说“今日论文推荐”“过去3天论文推荐”“过去一周论文推荐”“最近7天论文”时使用。
-  这个 skill 负责串联 3 个独立步骤：fetch → review → notes。
+description: >-
+  Entry point for a daily life-science paper digest. Use when the user asks
+  for today's papers, papers from the last N days, or a Daily Paper Bio run
+  (Chinese triggers include 今日论文推荐, 过去N天论文推荐, 最近7天论文).
+  Orchestrates fetch, structured review, must-read notes, and closeout into
+  an Obsidian vault.
 ---
 
-# Daily Papers
+# Daily Papers (Grok Bot)
 
-这是面向用户的一句话入口。默认不要直接跑内部一键脚本；要按原版架构顺序串联独立 skill。
+This is the user-facing entry point. Run the Python pipeline in this repository,
+then you (the assistant) write the review decisions and must-read notes. Do not
+call Codex CLI, and do not assume a PowerShell-only environment.
 
-## 触发场景
+All commands below start from `REPO_ROOT`, the checkout that contains
+`daily-papers/`, `paper-reader/`, and `_shared/` as siblings. Use `python3`.
 
-- `今日论文推荐`
-- `过去3天论文推荐`
-- `过去一周论文推荐`
-- `最近7天论文`
+Configured topics, the Obsidian vault path, and date windows belong in
+`_shared/user-config.json` and in the routine that invokes this skill — not
+hard-coded here.
 
-## 执行原则
+## Date window
 
-1. 先解析时间范围。
-2. 然后调用 `daily-papers-fetch`。
-3. fetch 完成后调用 `daily-papers-review`。
-4. review 完成后调用 `daily-papers-notes`。
-5. 最后向用户汇报：
-   - 推荐文件路径
-   - 必读 / 值得看 / 可跳过各多少篇
-   - 生成了多少篇必读笔记
-   - 是否刷新了索引
+- Today / daily: `--days 1`
+- Last N days: `--days N`
+- `--date` is the inclusive end date. The window is `[date-(N-1), date]`.
+- If the user gives an explicit closed range such as `2026-03-21` to
+  `2026-03-24`, normalize the dates and pass `--date 2026-03-24 --days 4`.
 
-## 时间范围
+## 1. Start a run
 
-- `今日论文推荐` / `今日论文` -> `--days 1`
-- `过去3天` / `过去三天` / `最近三天` / `近三天` -> `--days 3`
-- `过去一周` / `最近7天` / `最近七天` / `过去七天` / `近7天` / `这周` -> `--days 7`
-- `过去两周` -> `--days 14`
-- `过去一个月` / `最近30天` -> `--days 30`
+First look for unfinished must-read note jobs from earlier runs, and resume
+those drafts before a new fetch can hide them from history dedup:
 
-如果用户给出明确闭区间，例如 `2025-3-21 到 2025-3-24 论文推荐`，先规范化日期为 `YYYY-MM-DD`，再转换为：
-
-```powershell
---date 2025-03-24 --days 4
+```bash
+python3 daily-papers/run_pipeline.py pending-notes
 ```
 
-`--date` 永远表示窗口结束日期（含当天），`--days` 是闭区间天数。
+If the command returns a `run_dir`, continue that run with the notes flow.
+Report `blocked_access` / `human_action_required` separately. Only retry with
+`notes-prepare "{RUN_DIR}" --retry-blocked` after access conditions actually
+improve. Do not keep triggering CAPTCHAs.
 
-## 临时关键词
+If you use a custom runs root, pass the same `--runs-root` to both
+`pending-notes` and `start`.
 
-如果用户明确给了临时关键词，例如：
+```bash
+python3 daily-papers/run_pipeline.py start --date YYYY-MM-DD --days N
+```
 
-`今日论文推荐，关键词 convergent evolution taste receptor`
+Save the returned `run_dir`. Later stages use only that directory, never
+legacy global temp files such as `daily_papers_enriched.json`. Optional flags:
+`--keywords "..."` for a one-off keyword override, `--refresh-profile` if the
+user asked to rebuild the library profile.
 
-则把这组词作为本次 `--keywords` 临时覆盖传给 fetch 步骤。当前抓取语义是：PubMed 先按日期抓宽候选池，再本地按关键词筛选和打分；当宽候选池触发 retmax 截断时，会用这组关键词追加补充检索。bioRxiv 先按日期和配置中的 `biorxiv_categories` 取候选，再本地筛选和打分。
+A network or data-source failure is not a zero-result success. The start
+command returns non-zero and records the error in the manifest.
 
-## 约束
+## 2. Review
 
-- 不要把 `run_pipeline.py` 当作默认入口；它只保留给调试或批处理。
-- 不要要求用户手动拆分三步；这是 skill 内部的组织方式。
-- review 阶段的评论由 Agent 自己写，不依赖 Python 批量生成点评。
+Follow [daily-papers-review](sand-workflow:daily-papers-review):
 
-## HARD GUARDRAILS: pipeline success
+```bash
+python3 daily-papers/run_pipeline.py review-prepare "{RUN_DIR}"
+# Author pass writes decisions.json, then a distinct audit pass reviews it.
+python3 daily-papers/run_pipeline.py review-audit-prepare "{RUN_DIR}" --auditor-id "{AUDITOR_UUID}"
+python3 daily-papers/run_pipeline.py review-finalize "{RUN_DIR}"
+```
 
-The pipeline must not interpret network failure as "no papers". Continue from fetch to review only when fetch wrote a successful `{TEMP_DIR}\daily_papers_fetch_status.json` for the requested date/window. If fetch fails, stop and report the failure; never use stale `daily_papers_enriched.json` and never publish an empty formal recommendation page.
-If every source fetch succeeds but top_count is zero, this is a valid no-match result rather than a pipeline failure. Enrich must write a fresh empty daily_papers_enriched.json, review must generate the dedicated non-empty no-match report, notes must be skipped, and the final summary must state that zero papers met the configured filters. Do not relax filters merely to avoid a zero result.
+When there are zero candidates, do not write decisions or invent a second
+reviewer. A `system_zero_result` page is published only if every enabled
+source completed successfully and truly returned nothing. Stop if fetch or
+source coverage failed.
+
+## 3. Must-read notes
+
+Follow [daily-papers-notes](sand-workflow:daily-papers-notes). Consume note
+obligations from the run manifest only. Never parse "must-read" back out of
+the published Markdown. A failed note must keep its job and diagnostics so
+the next run can resume it.
+
+Each note uses an authoring pass that writes `note-draft.json`, then a
+distinct audit pass. After the notes you can finish in this run are
+published, close out without waiting on blocked papers:
+
+```bash
+python3 daily-papers/run_pipeline.py closeout "{RUN_DIR}"
+```
+
+Closeout backfills completed note links from accepted decisions, updates
+history, and refreshes MOCs when configured. Unfinished jobs stay in the
+manifest and in `pending-notes`. The run returns `awaiting_notes`; do not
+report total success. Re-run the same closeout command after later notes
+land. It is idempotent and does not regex-rewrite old Markdown.
+
+## Done when
+
+- The recommendation page passed structured validation and was published atomically.
+- Every must-read job is `complete` or the user explicitly `waived` it.
+  `blocked_access`, `human_action_required`, and `failed` stay unfinished
+  and are reported paper by paper.
+- Closeout, history, and MOCs may cover the completed subset; unfinished
+  jobs must not be swallowed by history dedup.
+- The final summary reports fetch, review, PDF, MinerU, figures, note QA,
+  and index status item by item.
+
+A network failure is not a zero result. If sources or review fail, stop
+before publishing a recommendation. One blocked note must not block other
+validated notes from being published and closed out. Do not reuse stale
+artifacts.
+
+## Optional WeChat digest
+
+If the user has the companion WeChat Grok bridge installed and the routine
+asks for it, send a short plain-text digest (title, must-read / worth-read
+counts, and the top few recommendations) after closeout. Skip this when the
+bridge is not configured. Do not put API keys or webhook URLs in this skill.

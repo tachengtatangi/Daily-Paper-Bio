@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +17,7 @@ class CleanupSummary:
     removed_bytes: int = 0
     pruned_dirs: int = 0
     kept_markdown_files: int = 0
+    kept_provenance_files: int = 0
     errors: list[str] = field(default_factory=list)
     removed_paths: list[str] = field(default_factory=list)
 
@@ -82,6 +85,9 @@ def cleanup_mineru_non_markdown(
         if keep_markdown and path.suffix.lower() == ".md":
             summary.kept_markdown_files += 1
             continue
+        if path.name == "mineru-provenance.json":
+            summary.kept_provenance_files += 1
+            continue
         try:
             size = path.stat().st_size
         except Exception:
@@ -108,6 +114,117 @@ def cleanup_mineru_non_markdown(
                 summary.errors.append(f"failed to prune {directory}: {exc}")
 
     return summary
+
+
+def cleanup_mineru_after_publication(
+    job_dir: Path | str,
+    *,
+    publication_committed: bool,
+    expected_evidence_seal_sha256: str,
+    allowed_roots: list[Path | str | None],
+    apply: bool = True,
+    max_listed_paths: int = 0,
+) -> CleanupSummary:
+    """Clean regenerable MinerU files from hash-bound acquisition provenance."""
+    job_root = Path(job_dir).expanduser().resolve()
+    summary = CleanupSummary(root="", applied=apply, keep_markdown=True)
+    if not publication_committed:
+        summary.errors.append("cleanup requires a committed publication")
+        return summary
+
+    safe_roots = _normalise_roots(allowed_roots)
+    if not safe_roots:
+        summary.errors.append("cleanup requires at least one allowed root")
+        return summary
+
+    seal_path = job_root / "evidence-seal.json"
+    expected_seal = str(expected_evidence_seal_sha256 or "").strip().lower()
+    if not seal_path.is_file() or not expected_seal:
+        summary.errors.append("cleanup requires a hash-bound evidence seal")
+        return summary
+    try:
+        seal_bytes = seal_path.read_bytes()
+        if hashlib.sha256(seal_bytes).hexdigest() != expected_seal:
+            summary.errors.append("evidence seal changed before cleanup")
+            return summary
+        seal = json.loads(seal_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        summary.errors.append(f"cannot read evidence seal: {exc}")
+        return summary
+    if not isinstance(seal, dict) or not isinstance(seal.get("assets"), list):
+        summary.errors.append("evidence seal is invalid")
+        return summary
+
+    source_path = (job_root / "source-manifest.json").resolve()
+    source_asset = next(
+        (
+            item
+            for item in seal["assets"]
+            if isinstance(item, dict)
+            and Path(str(item.get("path") or "")).resolve() == source_path
+        ),
+        None,
+    )
+    if not isinstance(source_asset, dict) or not source_path.is_file():
+        summary.errors.append("sealed source manifest is missing")
+        return summary
+    try:
+        source_bytes = source_path.read_bytes()
+        if hashlib.sha256(source_bytes).hexdigest() != source_asset.get("sha256"):
+            summary.errors.append("sealed source manifest changed")
+            return summary
+        source = json.loads(source_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        summary.errors.append(f"cannot read sealed source manifest: {exc}")
+        return summary
+    if not isinstance(source, dict):
+        summary.errors.append("source manifest must be a JSON object")
+        return summary
+
+    mineru = source.get("mineru") if isinstance(source.get("mineru"), dict) else {}
+    pdf = source.get("pdf") if isinstance(source.get("pdf"), dict) else {}
+    output_text = str(mineru.get("output_dir") or "").strip()
+    markdown_text = str(mineru.get("original_path") or "").strip()
+    markdown_sha256 = str(mineru.get("sha256") or "").strip().lower()
+    pdf_sha256 = str(pdf.get("sha256") or "").strip().lower()
+    summary.root = output_text
+    if not output_text or not markdown_text:
+        summary.errors.append("sealed source manifest lacks MinerU cleanup provenance")
+        return summary
+    try:
+        output_root = Path(output_text).expanduser().resolve()
+        markdown_path = Path(markdown_text).expanduser().resolve()
+    except Exception as exc:
+        summary.errors.append(f"cannot resolve MinerU paths: {exc}")
+        return summary
+    summary.root = str(output_root)
+
+    containing_roots = [root for root in safe_roots if _is_relative_to(output_root, root)]
+    if not containing_roots:
+        summary.errors.append("target is outside allowed cleanup roots")
+        return summary
+    if any(output_root == root for root in containing_roots):
+        summary.errors.append("refusing to clean an entire allowed root")
+        return summary
+    if (
+        not pdf_sha256
+        or output_root.name.lower() != pdf_sha256
+        or output_root.parent.name.casefold() != "mineru"
+        or markdown_path.suffix.lower() != ".md"
+        or not markdown_path.is_file()
+        or not _is_relative_to(markdown_path, output_root)
+        or hashlib.sha256(markdown_path.read_bytes()).hexdigest() != markdown_sha256
+    ):
+        summary.errors.append("MinerU cleanup provenance is incomplete or inconsistent")
+        return summary
+
+    return cleanup_mineru_non_markdown(
+        output_root,
+        keep_markdown=True,
+        apply=apply,
+        allowed_roots=safe_roots,
+        max_listed_paths=max_listed_paths,
+    )
 
 
 def format_bytes(size: int) -> str:

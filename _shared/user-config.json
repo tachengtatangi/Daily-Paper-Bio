@@ -1,11 +1,5 @@
 {
-  "llm": {
-    "_comment": "Optional fallback. Codex CLI is preferred. If Codex is unavailable, set an OpenAI-compatible API key in user-config.local.json, not here.",
-    "api_key": "",
-    "base_url": "",
-    "model": "gpt-4o-mini"
-  },
-  "_paths_comment": "Set paths.obsidian_vault to your own Obsidian vault absolute path before running. temp_folder can stay empty to use the system temp directory.",
+  "_comment": "Public template. Set paths.obsidian_vault to your vault, then replace the example topics with your own. Put API keys only in user-config.local.json (gitignored).",
   "paths": {
     "obsidian_vault": "CHANGE_ME_OBSIDIAN_VAULT_PATH",
     "paper_notes_folder": "PaperNotes",
@@ -28,35 +22,51 @@
     "biorxiv_categories": [
       "Evolutionary Biology",
       "Genomics",
-      "Bioinformatics",
-      "Microbiology",
-      "Neuroscience"
+      "Zoology"
     ],
     "elsevier_api_key": "",
     "_elsevier_comment": "Optional. Put the real key in user-config.local.json. Used only for Elsevier / ScienceDirect full-text retrieval."
   },
-  "_daily_papers_comment": "Replace the example keywords with your own research interests. For first-time debugging, keep min_quartile at 4 and min_score at 1; tighten later.",
+  "_daily_papers_comment": "The keywords below are an example profile for bat chemoreceptor evolution. Replace them with your own research interests. For a first test run, keep min_quartile at 4 and min_score at 1, then tighten.",
   "daily_papers": {
     "update_profile_from_pdf_library": false,
-    "keywords": [
-      "genome evolution",
-      "comparative genomics",
-      "molecular adaptation",
-      "single-cell genomics",
-      "protein structure",
-      "microbiome"
+    "research_interests": [
+      "Evolution of bat chemoreceptor genes, including olfactory, taste, and vomeronasal receptors, and how repertoire size and molecular adaptation change across lineages."
     ],
+    "keywords": [
+      "chemoreceptor",
+      "olfactory receptor",
+      "taste receptor",
+      "bitter taste receptor",
+      "vomeronasal",
+      "receptor repertoire",
+      "sensory evolution",
+      "gene family evolution",
+      "comparative genomics",
+      "genome evolution",
+      "molecular adaptation"
+    ],
+    "keyword_variants": {},
     "domain_boost_can_admit": false,
     "domain_boost_keywords": [
-      "evolution",
-      "genomics",
-      "transcriptomics",
-      "phylogenomics",
-      "functional genomics",
-      "human genetics",
-      "model organism"
+      "bat",
+      "bats",
+      "chiroptera",
+      "mammal",
+      "mammalian",
+      "echolocation",
+      "tas1r",
+      "tas2r",
+      "vomeronasal receptor",
+      "olfactory evolution",
+      "gustatory receptor"
     ],
-    "negative_keywords": [],
+    "negative_keywords": [
+      "crop",
+      "cultivar",
+      "battery",
+      "catalyst"
+    ],
     "rejected_journals": [],
     "profile_boost_keywords": [],
     "search_retmax": 5000,

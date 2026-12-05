@@ -1,10 +1,20 @@
-English: [README.en.md](README.en.md)
+[简体中文](README.zh-CN.md)
 
-# Daily Paper Bio
+# Daily Paper Bio for Grok Bot
 
-Daily Paper Bio 是一套面向生命科学论文筛选和 Obsidian 笔记的 Codex skills。它解决的事情很简单：你不想每天手动翻 PubMed、bioRxiv、出版社页面和一堆 PDF，但又希望知道今天有没有真正值得看的论文。
+A Grok Bot skill pack for daily life-science paper triage. It fetches recent
+papers from PubMed and bioRxiv, scores them against your research topics,
+writes an Obsidian recommendation page, and produces full structured notes
+only for the papers marked must-read.
 
-日常使用时，基本只需要对 Codex 说一句话：
+This is a Grok Bot port of [Daily-Paper-Bio](https://github.com/tachengtatangi/Daily-Paper-Bio),
+itself adapted from [huangkiki/dailypaper-skills](https://github.com/huangkiki/dailypaper-skills).
+The original public repository targeted Codex. The Python pipeline here is
+updated to the November 2026 local skills, and the `SKILL.md` files at the
+repository root are rewritten for Grok Bot. Codex-oriented skill texts are
+kept under [`codex/`](codex/README.md).
+
+In everyday use you say one sentence to Grok Bot:
 
 ```text
 今日论文推荐
@@ -12,21 +22,39 @@ Daily Paper Bio 是一套面向生命科学论文筛选和 Obsidian 笔记的 Co
 读一下这篇论文 https://pubmed.ncbi.nlm.nih.gov/41803465/
 ```
 
-它会抓取新论文，按你的研究方向筛一轮，写入 Obsidian 推荐页，并只为「必读」论文生成完整结构化笔记。
+Or, in English:
 
-本项目参考并改造自 [huangkiki/dailypaper-skills](https://github.com/huangkiki/dailypaper-skills)。原版主要面向 arXiv / HuggingFace Daily 论文流；这个版本围绕 PubMed、bioRxiv、出版社网页、CAS 期刊分区、PDF 提取和生物医学方向 Obsidian 笔记重新整理。
+```text
+Today's paper digest
+Papers from the last 7 days
+Read this paper https://pubmed.ncbi.nlm.nih.gov/41803465/
+```
 
-## 它会帮你做什么
+You can also attach a Grok Bot routine so the digest runs every morning.
+An example prompt is in [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md).
+A short sample recommendation page is in [`examples/digest-example.md`](examples/digest-example.md).
 
-- 从 PubMed 和 bioRxiv 抓近期论文。
-- 用你的 `keywords`、`domain_boost_keywords`、`negative_keywords`、期刊黑名单和可选 CAS 分区进行筛选打分。
-- 生成每日推荐页，分成「必读 / 值得看 / 可跳过」。
-- review 阶段由 Codex Agent 写审稿人口吻的真实评论，不把模板草稿直接发布。
-- 只为「必读」论文生成完整笔记，避免把所有候选都读一遍浪费时间。
-- 支持 PubMed URL、DOI、出版社网页、本地 PDF 和 bioRxiv PDF。
-- 自动维护 Obsidian 论文目录页和概念索引。
+## What it does
 
-最后在 Obsidian 里大概会长这样：
+- Fetches recent papers from PubMed and bioRxiv.
+- Scores them with your `research_interests`, `keywords`,
+  `domain_boost_keywords`, `negative_keywords`, optional journal
+  denylist, and optional CAS quartile filter.
+- Publishes a daily recommendation page with `must-read`, `worth-read`,
+  and `skip` buckets, plus a short daily judgment.
+- You (the Grok Bot assistant) write the reviewer-style comments and
+  notes; the scripts prepare evidence, validate anchors, and publish
+  atomically.
+- Builds full structured notes only for must-read papers, using MinerU
+  when it is available.
+- Reads a PubMed URL, DOI, publisher page, local PDF, or bioRxiv PDF on
+  demand.
+- Maintains Obsidian paper-note indexes and concept MOCs.
+- Optionally sends a short plain-text digest through the companion
+  WeChat Grok bridge repository (`wechat-grok-bridge-public`), if you
+  have that bridge set up separately.
+
+The Obsidian layout looks like this:
 
 ```text
 ObsidianVault/
@@ -40,9 +68,106 @@ ObsidianVault/
 └── AllPdfFig/
 ```
 
-## 怎么用
+The shipped example topics are for **bat chemoreceptor evolution**
+(olfactory, taste, and vomeronasal receptors). Change them to your own
+field before the first real run.
 
-每日推荐：
+## Install into Grok Bot
+
+The skills and the Python pipeline need to stay together. Clone or copy
+the whole repository to a stable path the bot can read, then point Grok
+Bot at the skill folders in that checkout. Do not copy a `SKILL.md` in
+isolation.
+
+```bash
+# Use a checkout of this repository that contains the grok-bot work
+# (locally this lives on the grok-bot branch; it is not published until you push it).
+cd /path/to/Daily-Paper-Bio
+python3 -m pip install -r daily-papers/requirements.txt
+```
+
+Then, in Grok Bot:
+
+1. Add these skill directories from the checkout (each one has a
+   `SKILL.md`): `daily-papers`, `daily-papers-fetch`,
+   `daily-papers-review`, `daily-papers-notes`, `paper-reader`,
+   `generate-mocs`.
+2. Tell the bot the checkout path. That path is `REPO_ROOT`. The
+   `_shared/` directory must remain a sibling of `daily-papers/`.
+3. Edit `_shared/user-config.json` in the checkout (see below).
+4. Optionally create a morning routine from
+   [`examples/routine-daily-papers.md`](examples/routine-daily-papers.md).
+
+If you later copy the tree into another skills directory, copy `_shared`
+and `daily-papers` and `paper-reader` together so imports keep working.
+
+Install [MinerU](https://github.com/opendatalab/MinerU) separately and
+make sure the `mineru` command works in the same environment the bot
+uses. This project does not vendor MinerU; it calls the local CLI when
+present. The internal equivalent is:
+
+```bash
+mineru -p "<pdf_path>" -o "<output_root>" --method auto --backend pipeline
+```
+
+Optional browser runtime, only needed for some publisher pages:
+
+```bash
+patchright install chromium
+```
+
+Optional NCBI and Elsevier keys go in `_shared/user-config.local.json`,
+never in the public config or in chat.
+
+## Configure
+
+Edit `_shared/user-config.json` after the checkout is in place.
+
+Minimum:
+
+```json
+{
+  "paths": {
+    "obsidian_vault": "/path/to/your/ObsidianVault"
+  },
+  "daily_papers": {
+    "research_interests": [
+      "Evolution of bat chemoreceptor genes, including olfactory, taste, and vomeronasal receptors."
+    ],
+    "keywords": ["chemoreceptor", "olfactory receptor", "taste receptor"],
+    "domain_boost_keywords": ["bat", "chiroptera", "vomeronasal"],
+    "negative_keywords": ["crop", "battery"]
+  }
+}
+```
+
+Use a POSIX path or a Windows path for `obsidian_vault`, depending on
+the machine that runs the bot. Do not commit a personal home directory
+or username.
+
+Copy the local override for secrets:
+
+```bash
+cp _shared/user-config.local.json.example _shared/user-config.local.json
+```
+
+Then fill in `ncbi_api_key` and, if you need ScienceDirect full text,
+`elsevier_api_key`. `_shared/user-config.local.json` is gitignored.
+
+Useful knobs:
+
+- `sources.biorxiv_categories` limits the bioRxiv slice (the example
+  uses Evolutionary Biology, Genomics, and Zoology).
+- `daily_papers.min_score` and `min_quartile` control how strict triage
+  is. If the first run returns nothing, set `min_quartile` to `4` and
+  `min_score` to `1`, then inspect `fetch/filter-audit.json`.
+- `automation.git_commit` and `automation.git_push` default to false.
+  Leave them false unless you really want the vault committed
+  automatically.
+
+## Everyday usage
+
+Daily recommendations:
 
 ```text
 今日论文推荐
@@ -52,243 +177,110 @@ ObsidianVault/
 今日论文推荐，关键词 convergent evolution taste receptor
 ```
 
-读单篇论文：
+Single-paper reading:
 
 ```text
 读一下这篇论文 https://pubmed.ncbi.nlm.nih.gov/41803465/
 快速看一下这篇论文 10.1101/2024.01.01.123456
-批判性分析这篇论文 D:\papers\paper.pdf
+批判性分析这篇论文 /path/to/paper.pdf
 ```
 
-手动刷新 Obsidian 索引：
+Refresh indexes:
 
 ```text
 更新索引
 ```
 
-## 需要准备什么
+The bot should run `python3 daily-papers/run_pipeline.py` (or
+`paper-reader/run_reader.py`) from `REPO_ROOT`, write decisions and
+notes itself, then publish through the finalize commands. Details are in
+each skill's `SKILL.md`.
 
-必需：
+## Daily routine
 
-- 支持本地 skills 的 Codex。
-- Python 3.10 或更新版本。
-- 一个 Obsidian vault。
+[`examples/routine-daily-papers.md`](examples/routine-daily-papers.md) is
+a ready-to-adapt Grok Bot routine prompt. A typical schedule is every
+morning in your local timezone, for example `0 8 * * *` at 08:00. The
+saved prompt should name your topics, the vault path or the config file
+to read, whether to write full must-read notes, and whether to also send
+a short WeChat digest.
 
-强烈推荐：
+The companion WeChat bridge is a separate repository. If it is not
+installed, omit that step; the Obsidian page is still the main output.
 
-- **MinerU**。这个项目不把 MinerU 打包进仓库，但如果本机能找到 `mineru` 命令，`paper-reader` 会优先用它提取 PDF 文本。实际使用下来，MinerU 从论文 PDF 里得到的 Markdown 往往比普通 PDF parser 更干净，尤其是双栏论文、复杂版式和长正文；这会直接影响必读笔记质量。
-  默认超时为 900 秒，并复用已存在的合格 MinerU Markdown。PyPDF/pypdf 只负责 PDF 结构与页数校验，以及 MinerU、pdftotext 都失败后的末级文本回退，不是默认正文提取器。
+## Browser sessions and human checks
 
-可选但有用：
+Publisher PDF and figure extraction can use `patchright` with
+per-publisher temporary profiles. The workflow does not copy your
+personal browser profile. If a publisher shows an explicit CAPTCHA, the
+skill does not click it. Record the limitation and fall back to an API,
+abstract, or HTML evidence that you actually have. Institutional login
+may need you in a visible browser once, and the check can reappear.
 
-- `patchright` Chromium，用于需要浏览器会话的出版社网页。
-- NCBI API key，用于加速 PubMed 请求。
-- Elsevier API key，用于可访问时读取 ScienceDirect / Cell Press 全文。
-
-## 浏览器会话和人机验证
-
-出版社 PDF 和 Figure 抓取会通过 `patchright` 使用按出版社分开的持久化浏览器 profile。这样可以复用 cookies 和 Cloudflare clearance；很多被动浏览器检测在第一次通过后，后续自动化会稳定很多。
-
-如果出版社明确显示 CAPTCHA 或 `Are you a robot?` 复选框，skill 不会尝试自动破解或自动点击。你可以在打开的浏览器窗口里手动完成一次验证，之后同一 profile 通常能复用验证 cookie。cookie 过期、网络/IP 改变、临时 profile 被清理，或出版社调整风控规则时，验证仍可能再次出现。
-
-如果要放到无人值守自动化里，建议先手动预热常用出版社页面，例如 Cell Press、ScienceDirect、Wiley、OUP、Nature、Science 和 PNAS。即使后续仍遇到访问限制，流程也应该明确报告访问受限，并回退到 API、摘要、HTML 正文或 HTML Figure 1 等可用证据，而不是一直空等。
-
-## 安装
-
-安装方式参考原版 skill 仓库：clone 以后，把 skill 目录复制到本机 Codex skills 目录。不需要额外安装脚本。
-
-先 clone 仓库：
-
-```bash
-git clone https://github.com/tachengtatangi/Daily-Paper-Bio.git
-cd Daily-Paper-Bio
-```
-
-安装 Python 依赖：
-
-```bash
-python -m pip install -r daily-papers/requirements.txt
-```
-
-安装 MinerU，并确保终端里能运行 `mineru`。请按 MinerU 官方文档选择适合你系统的安装方式。Daily Paper Bio 只调用本机已有的 MinerU CLI，不会在仓库里内置 MinerU。
-
-内部实际调用大致是：
-
-```bash
-mineru -p "<pdf_path>" -o "<output_root>" --method auto --backend pipeline
-```
-
-可选安装浏览器运行时：
-
-```bash
-patchright install chromium
-```
-
-把 skill 目录复制到 Codex。
-
-macOS / Linux / Git Bash：
-
-```bash
-mkdir -p ~/.codex/skills
-cp -R _shared daily-papers daily-papers-fetch daily-papers-review daily-papers-notes paper-reader generate-mocs playwright ~/.codex/skills/
-```
-
-Windows PowerShell：
-
-```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.codex\skills"
-Copy-Item -Recurse -Force _shared,daily-papers,daily-papers-fetch,daily-papers-review,daily-papers-notes,paper-reader,generate-mocs,playwright "$env:USERPROFILE\.codex\skills\"
-```
-
-如果是在已有安装上更新，先备份或事后恢复你的本地配置：
-
-```text
-~/.codex/skills/_shared/user-config.json
-~/.codex/skills/_shared/user-config.local.json
-```
-
-## 配置
-
-安装后编辑运行目录里的配置：
-
-```text
-~/.codex/skills/_shared/user-config.json
-```
-
-至少要改 Obsidian vault 路径和研究关键词：
-
-```json
-{
-  "paths": {
-    "obsidian_vault": "C:\\Users\\YourName\\Documents\\Obsidian\\PaperVault"
-  },
-  "daily_papers": {
-    "keywords": ["genome evolution", "comparative genomics"],
-    "domain_boost_keywords": ["mammalian", "sensory receptor"],
-    "negative_keywords": ["crop", "bacteria"]
-  }
-}
-```
-
-真实 API key 放在 local 覆盖文件里，不要写进公开配置：
-
-```bash
-cp ~/.codex/skills/_shared/user-config.local.json.example ~/.codex/skills/_shared/user-config.local.json
-```
-
-Windows PowerShell：
-
-```powershell
-Copy-Item "$env:USERPROFILE\.codex\skills\_shared\user-config.local.json.example" "$env:USERPROFILE\.codex\skills\_shared\user-config.local.json"
-```
-
-然后按需填写：
-
-```json
-{
-  "sources": {
-    "ncbi_api_key": "",
-    "elsevier_api_key": ""
-  },
-  "llm": {
-    "api_key": "",
-    "base_url": "",
-    "model": "gpt-4o-mini"
-  }
-}
-```
-
-`user-config.local.json` 已经被 `.gitignore` 排除。不要提交真实 API key、cookie 或你的本机私有路径。
-
-## CAS 分区表
-
-仓库包含可再分发的 CAS 期刊分区表：
-
-```text
-_shared/data/cas_quartiles_2025.xlsx
-```
-
-它用于 PubMed 论文的期刊分区过滤。bioRxiv 预印本不受 CAS 分区过滤。第一次调试时建议先放宽：
-
-```json
-{
-  "daily_papers": {
-    "min_quartile": 4,
-    "min_score": 1
-  }
-}
-```
-
-确认有结果后，再把阈值收紧到你的阅读容量能承受的程度。
-
-## 它内部大概怎么跑
-
-`今日论文推荐` 实际拆成三步：
-
-1. `daily-papers-fetch`：抓 PubMed + bioRxiv，打分，去重，富化元数据，写入临时 JSON。
-2. `daily-papers-review`：生成结构化 draft，由 Codex Agent 写真实评论，然后发布正式 Obsidian Markdown 并更新 history。
-3. `daily-papers-notes`：只为「必读」论文生成完整笔记，回填链接，刷新 MOC。
-
-如果只是想测试抓取和 draft 生成，不发布正式推荐页：
-
-```bash
-python daily-papers/run_pipeline.py --date 2026-07-03 --days 3 --notes-limit 0
-```
-
-这个命令只会在配置的临时目录里生成 draft。draft 不是正式推荐页，里面任何 `TODO_AGENT` 都必须由 review 阶段替换后才能发布。
-
-## 仓库里有什么
+## Repository layout
 
 ```text
 Daily-Paper-Bio/
-├── _shared/                 # 共享配置、CAS 查询、MOC 生成器
-├── daily-papers/            # 抓取、打分、富化、draft、history
-├── daily-papers-fetch/      # fetch skill 包装
-├── daily-papers-review/     # review skill 包装
-├── daily-papers-notes/      # notes skill 包装
-├── paper-reader/            # 单篇论文阅读和笔记生成
-├── generate-mocs/           # Obsidian 索引生成
-├── playwright/              # 浏览器辅助 skill
-├── README.md
-└── README.en.md
+├── daily-papers/            # fetch, score, enrich, review, notes, closeout
+├── daily-papers-fetch/      # fetch skill
+├── daily-papers-review/     # review skill
+├── daily-papers-notes/      # must-read notes skill
+├── paper-reader/            # single-paper reader
+├── generate-mocs/           # Obsidian index generation
+├── _shared/                 # config and shared helpers
+├── examples/                # routine prompt and sample digest
+├── codex/                   # Codex SKILL.md texts (optional)
+├── playwright/              # optional Codex browser helper, unused by Grok Bot
+└── README.md
 ```
-
-日常真正会直接用到的主要是：
-
-- `daily-papers`
-- `paper-reader`
-- `generate-mocs`
-
-其他几个 skill 是为了把流水线拆清楚，方便调试和重跑。
 
 ## FAQ
 
-**一定要用 Obsidian 吗？**
+**Do I have to use Obsidian?**
 
-不一定。输出本质是 Markdown。但这个 workflow 会用到 wiki link、目录页和概念页，所以 Obsidian 最顺手。
+The files are Markdown, so you can read them anywhere. Obsidian is
+recommended because the workflow uses wiki links, indexes, and concept
+pages.
 
-**一定要装 MinerU 吗？**
+**Do I have to use MinerU?**
 
-不是硬依赖，但强烈建议装。没有 MinerU 时会回退到本地 PDF parser，很多论文也能读；但多栏 PDF 和复杂版式下，MinerU 的正文提取通常更稳定，笔记质量会明显更好。
+No, but it is strongly recommended. Without it, a paper cannot receive a
+`full_text` note tier. The reader can still prepare abstract-level
+notes when an abstract is available.
 
-**为什么推荐结果是 0？**
+**Why did I get zero recommendations?**
 
-先把 `min_quartile` 改成 `4`、`min_score` 改成 `1`，然后看 `daily_papers_filter_audit.json`。大多数 0 结果来自关键词太窄、分区过滤太严，或者负面词误杀。
+First set `min_quartile` to `4` and `min_score` to `1`, then inspect
+`RUN_DIR/fetch/filter-audit.json`. Typical causes are keywords that are
+too narrow, a strict quartile filter, or negative keywords that match
+too much.
 
-**会自动 commit 我的 Obsidian vault 吗？**
+**Does this automatically commit my Obsidian vault?**
 
-默认不会。`automation.git_commit` 和 `automation.git_push` 默认都是 false。
+No. `automation.git_commit` and `automation.git_push` are false by
+default.
 
-**生成的笔记能直接用于论文写作吗？**
+**Can this replace reading the paper?**
 
-建议把它当成 related work 整理、阅读记录和追问提纲。AI 生成内容可能误读或遗漏，正式写作前必须回到原文核验。
+No. Treat it as triage, reading notes, and a starting point for
+related-work organization. Generated comments can be wrong; check
+important claims against the original paper.
 
-## 免责声明
+**What happened to the Codex version?**
 
-这是个人研究工作流的开源整理，不是保证完全稳定的产品。AI 生成的推荐、点评和笔记可能有事实错误、遗漏或误读，更适合作为辅助工具，而不是替代自己的研究判断。
+The November 2026 Codex `SKILL.md` files are under `codex/`, and they
+use the same Python pipeline. See [`codex/README.md`](codex/README.md).
+
+## Disclaimer
+
+This is a personal research workflow, not a fully managed product.
+AI-generated recommendations, comments, and notes may contain factual
+errors, omissions, or misreadings. Use it as an assistant, not as a
+replacement for your own judgment.
 
 ## License
 
-Apache-2.0。见 [LICENSE](LICENSE)。
+Apache-2.0. See [LICENSE](LICENSE).
 
-部分辅助资源保留自身声明，例如 `playwright/` 下的 license/notice 文件。
+Some bundled helper assets keep their own notices, including files under
+`playwright/`.

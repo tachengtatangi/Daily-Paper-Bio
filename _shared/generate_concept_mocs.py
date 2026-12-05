@@ -10,12 +10,26 @@ _SHARED_DIR = Path(__file__).resolve().parent
 if str(_SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(_SHARED_DIR))
 
+from user_config import concepts_dir
+from workflow_state import FileLock, atomic_write_text
+
 
 def is_backup_note(rel: Path) -> bool:
     return any(".bak-" in part or part.endswith(".bak") for part in rel.parts)
 
 
-from user_config import concepts_dir
+def _scan_notes(concepts_root: Path) -> list[Path]:
+    notes = []
+    for path in sorted(concepts_root.rglob("*.md")):
+        rel = path.relative_to(concepts_root)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if is_backup_note(rel):
+            continue
+        if rel.name == "_concepts.md":
+            continue
+        notes.append(rel)
+    return notes
 
 
 def main() -> int:
@@ -23,40 +37,41 @@ def main() -> int:
     concepts_root.mkdir(parents=True, exist_ok=True)
     out_path = concepts_root / "_concepts.md"
 
-    notes = []
-    if concepts_root.exists():
-        for path in sorted(concepts_root.rglob("*.md")):
-            rel = path.relative_to(concepts_root)
-            if any(part.startswith(".") for part in rel.parts):
-                continue
-            if is_backup_note(rel):
-                continue
-            if rel.name == "_concepts.md":
-                continue
-            notes.append(rel)
+    with FileLock(out_path.with_suffix(out_path.suffix + ".lock"), timeout=60.0):
+        notes = _scan_notes(concepts_root)
+        lines = [
+            "---",
+            "tags: [MOC, auto-generated]",
+            "generated_by: dailypaper-skills",
+            "---",
+            "",
+            "# 概念索引",
+            "",
+            f"- 根目录: `{concepts_root}`",
+            f"- 总概念数: `{len(notes)}`",
+            "",
+        ]
+        if notes:
+            for rel in notes:
+                target = (
+                    (concepts_root / rel)
+                    .relative_to(concepts_root.parent)
+                    .with_suffix("")
+                    .as_posix()
+                )
+                lines.append(f"- [[{target}|{rel.stem}]]")
+        else:
+            lines.append("- 暂无概念笔记")
+        lines.append("")
+        atomic_write_text(out_path, "\n".join(lines))
 
-    lines = [
-        "---",
-        "tags: [MOC, auto-generated]",
-        "generated_by: dailypaper-skills",
-        "---",
-        "",
-        "# 概念索引",
-        "",
-        f"- 根目录: `{concepts_root}`",
-        f"- 总概念数: `{len(notes)}`",
-        "",
-    ]
-    if notes:
-        for rel in notes:
-            target = (concepts_root / rel).relative_to(concepts_root.parent).with_suffix("").as_posix()
-            lines.append(f"- [[{target}|{rel.stem}]]")
-    else:
-        lines.append("- 暂无概念笔记")
-    lines.append("")
-
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(json.dumps({"output": str(out_path), "indexed_notes": len(notes)}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {"output": str(out_path), "indexed_notes": len(notes)},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

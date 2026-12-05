@@ -1,73 +1,71 @@
 ---
 name: generate-mocs
-description: |
-  重新生成 Obsidian 里的目录页 / 导航页（MOC）。
-  当用户说“更新索引”“更新论文和概念目录”“刷新论文和概念目录”“刷新MOC”时使用。
+description: >-
+  Rebuild Obsidian map-of-content (MOC) / index pages for paper notes and
+  concepts. Use when the user asks to update indexes, refresh paper and
+  concept catalogs, or refresh MOCs (Chinese triggers include 更新索引,
+  更新论文和概念目录, 刷新MOC).
 ---
 
-# 更新目录页
+# Generate MOCs (Grok Bot)
 
-这个 skill 用于手动补刷 Obsidian 里的目录页 / 导航页（MOC）。
+Use this skill to rebuild the Obsidian catalog / navigation pages (MOCs)
+by hand. Daily closeout can also refresh them when
+`automation.auto_refresh_indexes` is true; a user-initiated run of this
+skill ignores that switch and always rebuilds.
 
-## Step 0: 读取共享配置
+Run commands from `REPO_ROOT`.
 
-先读取 `../_shared/user-config.json`，如果 `../_shared/user-config.local.json` 存在，再用它覆盖默认值。
+## 0. Read shared config
 
-显式生成并在后续统一使用这些变量：
+Load `_shared/user-config.json`, then overlay
+`_shared/user-config.local.json` if it exists. Resolve:
 
-- `VAULT_PATH`
-- `NOTES_PATH`
-- `CONCEPTS_PATH`
-- `AUTO_REFRESH_INDEXES`
-- `GIT_COMMIT_ENABLED`
-- `GIT_PUSH_ENABLED`
-
-其中：
-
+- `VAULT_PATH` from `paths.obsidian_vault`
 - `NOTES_PATH = {VAULT_PATH}/{paper_notes_folder}`
 - `CONCEPTS_PATH = {NOTES_PATH}/{concepts_folder}`
-- `GIT_PUSH_ENABLED` 只有在 `GIT_COMMIT_ENABLED=true` 时才可能为真
+- `AUTO_REFRESH_INDEXES`, `GIT_COMMIT_ENABLED`, `GIT_PUSH_ENABLED`
 
-后续步骤统一使用上面的变量。
+`GIT_PUSH_ENABLED` can be true only when `GIT_COMMIT_ENABLED` is true.
 
-## 执行步骤
+Do not print API keys or other secret values from the local config.
 
-1. 运行概念目录页脚本：
+## Steps
 
-```bash
-python3 ../_shared/generate_concept_mocs.py
-```
-
-2. 运行论文目录页脚本：
+1. Rebuild concept catalog pages:
 
 ```bash
-python3 ../_shared/generate_paper_mocs.py
+python3 _shared/generate_concept_mocs.py
 ```
 
-3. 汇报：
-   - 扫描了多少个目录
-   - 新建 / 更新了多少个目录页
-   - 目录页文件写到了哪里
+2. Rebuild paper catalog pages:
 
-## git 自动化
+```bash
+python3 _shared/generate_paper_mocs.py
+```
 
-默认配置下：
+3. Report how many directories were scanned, how many catalog pages were
+   created or updated, and where they were written.
 
-- `AUTO_REFRESH_INDEXES=true`
-- `GIT_COMMIT_ENABLED=false`
-- `GIT_PUSH_ENABLED=false`
+## Git automation
 
-只有在 `GIT_COMMIT_ENABLED=true` 时才做 git 操作，并且必须先检查：
+Defaults are `AUTO_REFRESH_INDEXES=true`, `GIT_COMMIT_ENABLED=false`,
+and `GIT_PUSH_ENABLED=false`.
 
-1. `VAULT_PATH/.git` 是否存在
-2. `git add` 之后是否真的有 staged changes
+Only if `GIT_COMMIT_ENABLED` is true:
 
-只有在上面两项都满足时才 commit。
+1. Check that `VAULT_PATH/.git` exists.
+2. Run `git add` and confirm there are staged changes.
+3. Commit only when both checks pass.
 
-只有在 `GIT_PUSH_ENABLED=true` 且仓库已配置远端时才 push。
+Push only when `GIT_PUSH_ENABLED` is true *and* the vault already has a
+remote. Never invent a remote or force-push. If this skill is running
+inside a routine that did not explicitly ask to push the vault, leave
+git alone even when the flags are true, and mention that the flags are
+set so the user can decide.
 
-## 结果要求
+## Requirements
 
-- 目录页生成逻辑必须来自仓库自带脚本，不依赖 `VAULT_PATH/scripts/*`
-- 重复运行应保持幂等
-- 用户手动运行这个 skill 时，不受 `AUTO_REFRESH_INDEXES` 开关影响
+- Catalog logic must come from this repository's scripts, not from
+  `VAULT_PATH/scripts/*`.
+- Re-runs should be idempotent.

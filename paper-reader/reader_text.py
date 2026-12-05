@@ -124,8 +124,23 @@ def parse_doi_candidate(value: str) -> str:
     return ""
 
 def find_doi_in_text(text: str) -> str:
-    match = re.search(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", text or "", re.IGNORECASE)
-    return match.group(0).rstrip(").,;]") if match else ""
+    text = text or ""
+    matches = list(re.finditer(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", text, re.IGNORECASE))
+    if not matches:
+        return ""
+    first = matches[0].group(0).rstrip(").,;]")
+    # A wrapped publisher DOI can end at its journal prefix (e.g. pnas.).
+    # Prefer its complete repetition in the header/footer, not an unrelated DOI.
+    if matches[0].group(0).endswith("."):
+        continuation = re.match(
+            r"[ \t]*\r?\n[ \t]*([A-Z0-9][-._;()/:A-Z0-9]*)",
+            text[matches[0].end():], re.IGNORECASE,
+        )
+        if continuation:
+            completed = (matches[0].group(0) + continuation.group(1)).split("/-/", 1)[0].rstrip(").,;]")
+            if any(match.group(0).rstrip(").,;]").casefold() == completed.casefold() for match in matches[1:]):
+                return completed
+    return first
 
 def first_sentence(text: str) -> str:
     clean = normalize_whitespace(text)

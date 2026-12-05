@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from http.client import IncompleteRead
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -39,6 +39,7 @@ from user_config import daily_papers_config, daily_papers_dir, ncbi_api_key as _
 from date_window import parse_window
 from cas_quartiles import lookup_journal
 from library_profile import load_or_build_library_profile
+from workflow_state import atomic_write_json
 
 _CONFIG = daily_papers_config()
 
@@ -94,8 +95,11 @@ PUBMED_FETCH_STATS = {
     "supplemental_esearch_count": 0,
     "supplemental_fetched_id_count": 0,
     "after_scoring": 0,
+    "truncated": False,
+    "truncation_reasons": [],
 }
 SOURCE_FETCH_ERRORS: list[dict] = []
+SOURCE_OUTCOMES: dict[str, dict] = {}
 
 DAILYPAPERS_DIR = daily_papers_dir()
 HISTORY_PATH = DAILYPAPERS_DIR / ".history.json"
@@ -195,7 +199,40 @@ BIORXIV_FETCH_STATS = {
     "pagination_pages": 0,
     "daily_fallback_triggered": False,
     "daily_fallback_count": 0,
+    "reported_total": 0,
+    "truncated": False,
+    "truncation_reasons": [],
 }
+
+
+def _record_truncation(stats: dict, reason: str, *, reported_total: int, limit: int) -> None:
+    stats["truncated"] = True
+    reasons = stats.setdefault("truncation_reasons", [])
+    event = {
+        "reason": str(reason),
+        "reported_total": max(0, int(reported_total)),
+        "limit": max(0, int(limit)),
+    }
+    if event not in reasons:
+        reasons.append(event)
+
+
+def _source_outcome(source: str, papers: list[dict], error_count: int) -> dict:
+    stats = PUBMED_FETCH_STATS if source == "pubmed" else BIORXIV_FETCH_STATS
+    truncated = bool(stats.get("truncated"))
+    if truncated:
+        status = "degraded"
+    elif error_count:
+        status = "degraded" if papers else "failed"
+    else:
+        status = "complete"
+    return {
+        "status": status,
+        "paper_count": len(papers),
+        "error_count": int(error_count),
+        "truncated": truncated,
+        "truncation_reasons": list(stats.get("truncation_reasons") or []),
+    }
 
 FORMULA_RESIDUE_RE = re.compile(r"\[\s*formula:\s*see\s*text\s*\]|\bformula:\s*see\s*text\b", re.IGNORECASE)
 CTRL_RESIDUE_RE = re.compile(r"[\uFFFD\u200B-\u200D\u2060]+")
@@ -235,6 +272,39 @@ def reset_filter_audit() -> None:
     for key in FILTER_AUDIT:
         FILTER_AUDIT[key] = []
     SOURCE_FETCH_ERRORS.clear()
+    SOURCE_OUTCOMES.clear()
+
+
+def _source_for_url(url: str) -> str:
+    host = urlsplit(str(url or "")).netloc.lower()
+    if "ncbi.nlm.nih.gov" in host:
+        return "pubmed"
+    if "biorxiv.org" in host:
+        return "biorxiv"
+    return host or "unknown"
+
+
+def _sanitized_endpoint(url: str) -> str:
+    parts = urlsplit(str(url or ""))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def record_source_fetch_error(
+    *, source: str, operation: str, kind: str, error: object, url: str = ""
+) -> None:
+    payload = {
+        "source": source or _source_for_url(url),
+        "operation": operation,
+        "endpoint": _sanitized_endpoint(url),
+        "kind": str(kind or "error"),
+        "error": re.sub(r"(?i)(api[_-]?key=)[^&\s]+", r"\1<redacted>", str(error or "")),
+    }
+    SOURCE_FETCH_ERRORS.append(payload)
+    print(
+        f"  [WARN] {payload['source']} {operation} failed at {payload['endpoint']}: "
+        f"{payload['kind']} {payload['error']}",
+        file=sys.stderr,
+    )
 
 
 # Lock protecting all writes to FILTER_AUDIT (parse_pubmed_xml runs in parallel).
@@ -268,6 +338,7 @@ def filter_audit_snapshot() -> dict:
     snapshot["_source_fetch_errors"] = list(SOURCE_FETCH_ERRORS)
     snapshot["_pubmed_stats"] = dict(PUBMED_FETCH_STATS)
     snapshot["_biorxiv_stats"] = dict(BIORXIV_FETCH_STATS)
+    snapshot["_source_outcomes"] = {key: dict(value) for key, value in SOURCE_OUTCOMES.items()}
     return snapshot
 
 
@@ -276,10 +347,10 @@ def _summarize_source_fetch_errors(limit: int = 3) -> str:
         return ""
     parts = []
     for item in SOURCE_FETCH_ERRORS[:limit]:
-        url = str(item.get("url", ""))
-        if len(url) > 180:
-            url = url[:177] + "..."
-        parts.append(f"{item.get('kind', 'error')} {url}: {item.get('error', '')}")
+        parts.append(
+            f"{item.get('source', 'source')}:{item.get('operation', 'request')} "
+            f"{item.get('kind', 'error')}: {item.get('error', '')}"
+        )
     extra = len(SOURCE_FETCH_ERRORS) - limit
     if extra > 0:
         parts.append(f"... and {extra} more")
@@ -615,12 +686,13 @@ def fetch_text_with_meta(url: str, timeout: int = 60, retries: int = 3, backoff_
         if attempt < retries - 1:
             time.sleep(backoff_base * (attempt + 1))
     if record_error:
-        SOURCE_FETCH_ERRORS.append({
-            "url": url,
-            "kind": last_kind,
-            "error": str(last_exc),
-        })
-        print(f"  [WARN] fetch failed {url}: {last_exc}", file=sys.stderr)
+        record_source_fetch_error(
+            source=_source_for_url(url),
+            operation="http_request",
+            kind=last_kind,
+            error=last_exc,
+            url=url,
+        )
     return "", last_kind
 
 
@@ -636,7 +708,13 @@ def fetch_json_with_meta(url: str, timeout: int = 60, retries: int = 3, backoff_
     try:
         return json.loads(raw), kind
     except json.JSONDecodeError as exc:
-        print(f"  [WARN] JSON parse failed {url}: {exc}", file=sys.stderr)
+        record_source_fetch_error(
+            source=_source_for_url(url),
+            operation="json_parse",
+            kind="invalid_json",
+            error=exc,
+            url=url,
+        )
         return {}, "json"
 
 
@@ -737,7 +815,14 @@ def iter_month_bounds(start_date: date, end_date: date):
         current = next_month
 
 
-def esearch_pubmed_query(query: str, start_date, end_date, retmax: int) -> tuple[list[str], int]:
+def esearch_pubmed_query(
+    query: str,
+    start_date,
+    end_date,
+    retmax: int,
+    *,
+    truncation_reason: str = "retmax",
+) -> tuple[list[str], int]:
     """Execute a single PubMed esearch query and return (ids, total_count)."""
     base_params = _add_ncbi_key({
         "db": "pubmed",
@@ -756,13 +841,29 @@ def esearch_pubmed_query(query: str, start_date, end_date, retmax: int) -> tuple
         return [], 0
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        record_source_fetch_error(
+            source="pubmed", operation="esearch_probe_parse", kind="invalid_json", error=exc, url=probe_url
+        )
         return [], 0
     count = int(data.get("esearchresult", {}).get("count", 0))
     if count <= 0:
         return [], 0
     target = count if retmax <= 0 else min(count, retmax)
+    if retmax > 0 and count > retmax:
+        _record_truncation(
+            PUBMED_FETCH_STATS,
+            truncation_reason,
+            reported_total=count,
+            limit=retmax,
+        )
     if target > PUBMED_ESEARCH_UID_LIMIT:
+        _record_truncation(
+            PUBMED_FETCH_STATS,
+            "service_uid_ceiling",
+            reported_total=count,
+            limit=PUBMED_ESEARCH_UID_LIMIT,
+        )
         print(
             f"  [WARN] PubMed esearch returned {count} IDs (capped to {PUBMED_ESEARCH_UID_LIMIT}). "
             "Consider using smaller date windows or per-day fetch to avoid truncation.",
@@ -782,9 +883,19 @@ def esearch_pubmed_query(query: str, start_date, end_date, retmax: int) -> tuple
             continue
         try:
             page_data = json.loads(page_raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            record_source_fetch_error(
+                source="pubmed", operation="esearch_page_parse", kind="invalid_json", error=exc, url=page_url
+            )
             continue
         ids.extend(page_data.get("esearchresult", {}).get("idlist", []))
+    if len(unique_keep_case(ids)) < target:
+        _record_truncation(
+            PUBMED_FETCH_STATS,
+            "service_result_shortfall",
+            reported_total=count,
+            limit=len(unique_keep_case(ids)),
+        )
     return ids, count
 
 
@@ -800,7 +911,13 @@ def esearch_pubmed_monthly_supplement(start_date: date, end_date: date, retmax: 
     all_ids: list[str] = []
     for month_start, month_end in iter_month_bounds(start_date, end_date):
         for supp_query in supplemental_queries:
-            extra_ids, extra_count = esearch_pubmed_query(supp_query, month_start, month_end, retmax)
+            extra_ids, extra_count = esearch_pubmed_query(
+                supp_query,
+                month_start,
+                month_end,
+                retmax,
+                truncation_reason="supplemental_retmax",
+            )
             all_ids.extend(extra_ids)
             if extra_count > 0:
                 PUBMED_FETCH_STATS["supplemental_esearch_count"] += extra_count
@@ -808,7 +925,13 @@ def esearch_pubmed_monthly_supplement(start_date: date, end_date: date, retmax: 
     return unique_keep_case(all_ids)
 
 
-def esearch_pubmed(start_date, end_date, retmax: int) -> list[str]:
+def esearch_pubmed(
+    start_date,
+    end_date,
+    retmax: int,
+    *,
+    truncation_reason: str = "retmax",
+) -> list[str]:
     query = build_pubmed_query()
     PUBMED_FETCH_STATS.update({
         "query": query,
@@ -819,9 +942,17 @@ def esearch_pubmed(start_date, end_date, retmax: int) -> list[str]:
         "supplemental_esearch_count": 0,
         "supplemental_fetched_id_count": 0,
         "after_scoring": 0,
+        "truncated": False,
+        "truncation_reasons": [],
     })
 
-    ids, count = esearch_pubmed_query(query, start_date, end_date, retmax)
+    ids, count = esearch_pubmed_query(
+        query,
+        start_date,
+        end_date,
+        retmax,
+        truncation_reason=truncation_reason,
+    )
     PUBMED_FETCH_STATS["esearch_count"] = count
     PUBMED_FETCH_STATS["fetched_id_count"] = len(ids)
     if count <= 0:
@@ -876,7 +1007,12 @@ def parse_pubmed_xml(xml_text: str) -> list[dict]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
-        print(f"  [WARN] efetch XML parse error: {exc}", file=sys.stderr)
+        record_source_fetch_error(
+            source="pubmed",
+            operation="efetch_xml_parse",
+            kind="invalid_xml",
+            error=exc,
+        )
         return []
 
     # Build prefilter term list once per batch (not once per article).
@@ -1166,6 +1302,9 @@ def reset_biorxiv_fetch_stats() -> None:
         "pagination_pages": 0,
         "daily_fallback_triggered": False,
         "daily_fallback_count": 0,
+        "reported_total": 0,
+        "truncated": False,
+        "truncation_reasons": [],
     })
 
 
@@ -1191,6 +1330,12 @@ def fetch_biorxiv_interval(start_date, end_date, timeout: int | None = None, ret
     # Use caller-supplied retmax (already scaled by days + capped) or fall back to global.
     effective_retmax = max(0, retmax if retmax is not None else BIORXIV_RETMAX)
     if effective_retmax == 0:
+        _record_truncation(
+            BIORXIV_FETCH_STATS,
+            "disabled_by_retmax",
+            reported_total=0,
+            limit=0,
+        )
         print("  bioRxiv disabled by biorxiv_retmax=0", file=sys.stderr)
         return [], False
 
@@ -1220,9 +1365,15 @@ def fetch_biorxiv_interval(start_date, end_date, timeout: int | None = None, ret
     cursor0, payload0, kind0 = fetch_cursor(0)
     collection0 = payload0.get("collection") if isinstance(payload0, dict) else None
     if not isinstance(collection0, list):
-        if kind0 != "ok":
-            BIORXIV_FETCH_STATS["fetch_failed_count"] += 1
-            had_failure = True
+        BIORXIV_FETCH_STATS["fetch_failed_count"] += 1
+        had_failure = True
+        if kind0 == "ok":
+            record_source_fetch_error(
+                source="biorxiv",
+                operation="response_schema",
+                kind="invalid_schema",
+                error="response is missing a list-valued collection",
+            )
         return papers, had_failure
     if not collection0:
         return papers, had_failure
@@ -1233,6 +1384,16 @@ def fetch_biorxiv_interval(start_date, end_date, timeout: int | None = None, ret
         total = int(message0.get("total") or len(collection0))
     except Exception:
         total = len(collection0)
+    BIORXIV_FETCH_STATS["reported_total"] = max(
+        int(BIORXIV_FETCH_STATS.get("reported_total") or 0), total
+    )
+    if total > effective_retmax:
+        _record_truncation(
+            BIORXIV_FETCH_STATS,
+            str(BIORXIV_FETCH_STATS.get("retmax_reason") or "retmax"),
+            reported_total=total,
+            limit=effective_retmax,
+        )
     max_items = min(total, effective_retmax)
     cursors = list(range(batch_size, max_items, batch_size))
     if not cursors:
@@ -1245,9 +1406,15 @@ def fetch_biorxiv_interval(start_date, end_date, timeout: int | None = None, ret
             cursor, payload, kind = future.result()
             collection = payload.get("collection") if isinstance(payload, dict) else None
             if not isinstance(collection, list):
-                if kind != "ok":
-                    BIORXIV_FETCH_STATS["fetch_failed_count"] += 1
-                    had_failure = True
+                BIORXIV_FETCH_STATS["fetch_failed_count"] += 1
+                had_failure = True
+                if kind == "ok":
+                    record_source_fetch_error(
+                        source="biorxiv",
+                        operation="response_schema",
+                        kind="invalid_schema",
+                        error=f"cursor {cursor} is missing a list-valued collection",
+                    )
                 continue
             if not collection:
                 continue
@@ -1281,9 +1448,12 @@ def fetch_biorxiv_papers(start_date, end_date, days: int = 1) -> list[dict]:
         return []
     # Scale retmax linearly with days (mirrors original skill's 400*days → 3000 cap).
     # biorxiv_retmax is a per-day budget; biorxiv_retmax_total_cap is the ceiling.
+    reset_biorxiv_fetch_stats()
     effective_retmax = (BIORXIV_RETMAX * max(1, days)) if BIORXIV_RETMAX > 0 else 0
+    retmax_reason = "retmax"
     if BIORXIV_RETMAX_TOTAL_CAP > 0 and effective_retmax > BIORXIV_RETMAX_TOTAL_CAP:
         effective_retmax = BIORXIV_RETMAX_TOTAL_CAP
+        retmax_reason = "configured_total_cap"
         print(
             f"  bioRxiv retmax capped: {BIORXIV_RETMAX}/day × {days} day(s) → capped at {BIORXIV_RETMAX_TOTAL_CAP} (biorxiv_retmax_total_cap)",
             file=sys.stderr,
@@ -1293,7 +1463,7 @@ def fetch_biorxiv_papers(start_date, end_date, days: int = 1) -> list[dict]:
             f"  bioRxiv retmax: {BIORXIV_RETMAX}/day × {days} day(s) = {effective_retmax or 'unlimited'}",
             file=sys.stderr,
         )
-    reset_biorxiv_fetch_stats()
+    BIORXIV_FETCH_STATS["retmax_reason"] = retmax_reason
     papers, had_failure = fetch_biorxiv_interval(start_date, end_date, retmax=effective_retmax)
     if had_failure and not papers and start_date != end_date:
         papers = fetch_biorxiv_interval_daily_recovery(start_date, end_date)
@@ -1329,30 +1499,13 @@ def format_pubmed_date(year: str, month: str = "", day: str = "") -> str:
 def paper_date_overlaps_window(date_text: str, start_date: date, end_date: date) -> bool:
     """Return True if date_text falls within [start_date, end_date]."""
     text = str(date_text or "").strip()
-    if not text:
-        return True  # no date info → include by default
-    parts = text.split("-")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return False
     try:
-        year = int(parts[0]) if len(parts) >= 1 else 0
-        month = int(parts[1]) if len(parts) >= 2 else 0
-        day_val = int(parts[2]) if len(parts) >= 3 else 0
-        if not year:
-            return True
-        if month and day_val:
-            resolved = date(year, month, day_val)
-            return start_date <= resolved <= end_date
-        if month:
-            month_start = date(year, month, 1)
-            if month == 12:
-                month_end = date(year + 1, 1, 1) - timedelta(days=1)
-            else:
-                month_end = date(year, month + 1, 1) - timedelta(days=1)
-            return month_start <= end_date and month_end >= start_date
-        year_start = date(year, 1, 1)
-        year_end = date(year, 12, 31)
-        return year_start <= end_date and year_end >= start_date
+        resolved = date.fromisoformat(text)
+        return start_date <= resolved <= end_date
     except (ValueError, TypeError):
-        return True
+        return False
 
 
 def apply_pubmed_date_window(paper: dict, start_date: date, end_date: date) -> bool:
@@ -1363,11 +1516,16 @@ def apply_pubmed_date_window(paper: dict, start_date: date, end_date: date) -> b
     windows, that first display date is the right semantic anchor.  Fall back to
     Epub/Entrez only when no journal/issue date is available.
     """
-    date_for_window = str(paper.get("date_for_window") or paper.get("date", "")).strip()
-    if not date_for_window:
-        return True
-    paper["date"] = date_for_window
-    return paper_date_overlaps_window(date_for_window, start_date, end_date)
+    candidates = unique_keep_case(
+        [paper.get("date_for_window", ""), paper.get("date", "")]
+        + list(paper.get("date_candidates") or [])
+    )
+    for candidate in candidates:
+        if paper_date_overlaps_window(candidate, start_date, end_date):
+            paper["date"] = candidate
+            paper["date_for_window"] = candidate
+            return True
+    return False
 
 
 def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
@@ -1376,8 +1534,10 @@ def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
     # search_retmax_total_cap applies a hard ceiling (0 = no cap), preventing
     # runaway multi-day queries (e.g. 7 days × 5000 = 35 000 without a cap).
     effective_retmax = (SEARCH_RETMAX * max(1, days)) if SEARCH_RETMAX > 0 else 0
+    retmax_reason = "retmax"
     if SEARCH_RETMAX_TOTAL_CAP > 0 and effective_retmax > SEARCH_RETMAX_TOTAL_CAP:
         effective_retmax = SEARCH_RETMAX_TOTAL_CAP
+        retmax_reason = "configured_total_cap"
         print(
             f"  PubMed retmax capped: {SEARCH_RETMAX}/day × {days} day(s) → capped at {SEARCH_RETMAX_TOTAL_CAP} (search_retmax_total_cap)",
             file=sys.stderr,
@@ -1387,7 +1547,12 @@ def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
             f"  PubMed retmax: {SEARCH_RETMAX}/day × {days} day(s) = {effective_retmax or 'unlimited'}",
             file=sys.stderr,
         )
-    ids = esearch_pubmed(start_date, end_date, effective_retmax)
+    ids = esearch_pubmed(
+        start_date,
+        end_date,
+        effective_retmax,
+        truncation_reason=retmax_reason,
+    )
     supplemental_cap = min(effective_retmax // 2 if effective_retmax > 0 else 5000, 5000)
     extra_ids = esearch_pubmed_monthly_supplement(start_date, end_date, supplemental_cap)
     if extra_ids:
@@ -1424,12 +1589,13 @@ def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
                 file=sys.stderr,
             )
             return _fetch_batch(batch[:mid]) + _fetch_batch(batch[mid:])
-        SOURCE_FETCH_ERRORS.append({
-            "url": url,
-            "kind": kind,
-            "error": f"{kind} after retries for PubMed efetch batch size {len(batch)}",
-        })
-        print(f"  [WARN] fetch failed {url}: {kind}", file=sys.stderr)
+        record_source_fetch_error(
+            source="pubmed",
+            operation="efetch_batch",
+            kind=kind,
+            error=f"{kind} after retries for batch size {len(batch)}",
+            url=url,
+        )
         return []
 
     # ── Parallel efetch ───────────────────────────────────────────────────────
@@ -1445,7 +1611,12 @@ def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
                 try:
                     papers.extend(fut.result())
                 except Exception as exc:
-                    print(f"  [WARN] efetch batch failed: {exc}", file=sys.stderr)
+                    record_source_fetch_error(
+                        source="pubmed",
+                        operation="efetch_worker",
+                        kind=exc.__class__.__name__,
+                        error=exc,
+                    )
 
     # Apply local date filter using primary display date (journal-first)
     before_date_filter = len(papers)
@@ -1461,7 +1632,7 @@ def fetch_pubmed_papers(start_date, end_date, days: int = 1) -> list[dict]:
 
 
 
-def write_fetch_status(path, status: str, target_date, start_date, days: int, top_count: int, error: str = "") -> None:
+def write_fetch_status(path, status: str, target_date, start_date, days: int, top_count: int, error: str = "", run_id: str = "") -> None:
     payload = {
         "status": status,
         "target_date": str(target_date),
@@ -1473,9 +1644,11 @@ def write_fetch_status(path, status: str, target_date, start_date, days: int, to
         "source_fetch_errors": list(SOURCE_FETCH_ERRORS),
         "pubmed_stats": dict(PUBMED_FETCH_STATS),
         "biorxiv_stats": dict(BIORXIV_FETCH_STATS),
+        "source_outcomes": {key: dict(value) for key, value in SOURCE_OUTCOMES.items()},
         "error": error,
+        "run_id": run_id,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(path, payload)
 
 def load_history() -> list[dict]:
     if HISTORY_PATH.exists():
@@ -1549,6 +1722,7 @@ def main():
         help="Override config keywords for this run. Split by comma/space/newline.",
     )
     parser.add_argument("--refresh-profile", action="store_true")
+    parser.add_argument("--run-dir", help="Write run-scoped artifacts below this directory.")
     args = parser.parse_args()
 
     global KEYWORDS
@@ -1574,23 +1748,56 @@ def main():
 
     papers = []
     if bool(_CONFIG.get("pubmed_enabled", True)):
-        papers.extend(fetch_pubmed_papers(start_date, target_date, days))
+        before_errors = len(SOURCE_FETCH_ERRORS)
+        try:
+            source_papers = fetch_pubmed_papers(start_date, target_date, days)
+        except Exception as exc:
+            record_source_fetch_error(
+                source="pubmed", operation="source_fetch", kind=exc.__class__.__name__, error=exc
+            )
+            source_papers = []
+        source_errors = len(SOURCE_FETCH_ERRORS) - before_errors
+        SOURCE_OUTCOMES["pubmed"] = _source_outcome("pubmed", source_papers, source_errors)
+        papers.extend(source_papers)
     if bool(_CONFIG.get("biorxiv_enabled", True)):
-        papers.extend(fetch_biorxiv_papers(start_date, target_date, days))
+        before_errors = len(SOURCE_FETCH_ERRORS)
+        try:
+            source_papers = fetch_biorxiv_papers(start_date, target_date, days)
+        except Exception as exc:
+            record_source_fetch_error(
+                source="biorxiv", operation="source_fetch", kind=exc.__class__.__name__, error=exc
+            )
+            source_papers = []
+        source_errors = len(SOURCE_FETCH_ERRORS) - before_errors
+        SOURCE_OUTCOMES["biorxiv"] = _source_outcome("biorxiv", source_papers, source_errors)
+        papers.extend(source_papers)
     top = merge_and_dedup(papers, target_date, days=days, top_n=top_n)
-    output_path = temp_file_path("daily_papers_top30.json")
-    filter_audit_path = temp_file_path("daily_papers_filter_audit.json")
-    fetch_status_path = temp_file_path("daily_papers_fetch_status.json")
-    filter_audit_path.write_text(json.dumps(filter_audit_snapshot(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.run_dir:
+        run_root = Path(args.run_dir).resolve()
+        run_id = run_root.name
+        output_path = run_root / "fetch" / "candidates.json"
+        filter_audit_path = run_root / "fetch" / "filter-audit.json"
+        fetch_status_path = run_root / "fetch" / "fetch-status.json"
+    else:
+        run_id = ""
+        output_path = temp_file_path("daily_papers_top30.json")
+        filter_audit_path = temp_file_path("daily_papers_filter_audit.json")
+        fetch_status_path = temp_file_path("daily_papers_fetch_status.json")
+    atomic_write_json(filter_audit_path, filter_audit_snapshot())
     try:
         raise_if_fetch_failed_without_candidates(top, stage="fetch_and_score")
     except RuntimeError as exc:
-        write_fetch_status(fetch_status_path, "failed", target_date, start_date, days, len(top), str(exc))
+        write_fetch_status(fetch_status_path, "failed", target_date, start_date, days, len(top), str(exc), run_id)
         print(str(exc), file=sys.stderr)
         print(f"  Wrote failure status: {fetch_status_path}", file=sys.stderr)
         raise SystemExit(2) from exc
-    output_path.write_text(json.dumps(top, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    write_fetch_status(fetch_status_path, "success", target_date, start_date, days, len(top))
+    atomic_write_json(output_path, top)
+    overall_status = "degraded" if any(
+        item.get("status") != "complete" for item in SOURCE_OUTCOMES.values()
+    ) else "success"
+    write_fetch_status(
+        fetch_status_path, overall_status, target_date, start_date, days, len(top), run_id=run_id
+    )
     print(f"  Wrote: {output_path}", file=sys.stderr)
     print(f"  Wrote: {filter_audit_path}", file=sys.stderr)
     print(f"  Wrote: {fetch_status_path}", file=sys.stderr)

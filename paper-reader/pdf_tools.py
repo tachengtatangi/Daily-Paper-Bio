@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import io
-import re
 from pathlib import Path
+import re
 
-# ── optional heavy deps ───────────────────────────────────────────────────────
+from reader_pdf_text import validate_pdf_bytes
+
 try:
     import fitz  # PyMuPDF
     _FITZ_OK = True
@@ -20,123 +21,218 @@ except ImportError:
     _PYPDF_OK = False
 
 
-def extract_fig1_from_pdf_bytes(pdf_bytes: bytes, out_path: Path | str) -> bool:
-    """
-    Extract Figure 1 from PDF bytes and save as PNG to out_path.
+def _rect_values(rect) -> list[float]:
+    return [round(float(value), 3) for value in (rect.x0, rect.y0, rect.x1, rect.y1)]
 
-    Strategy:
-    1. Use fitz get_text("dict") to locate caption "Fig. 1" / "Figure 1" text blocks
-       and image blocks by bounding-box.
-    2. Crop the combined region (figure + caption) and render at 3×.
-    3. Fallback: first large embedded bitmap ≥500×400 px.
-    Returns True if an image was saved.
+
+def extract_figure_candidate_from_pdf_bytes(
+    pdf_bytes: bytes,
+    out_path: Path | str,
+    *,
+    allow_unverified: bool = True,
+) -> dict:
+    """Extract caption-verified Figure 1 or an explicitly unverified candidate.
+
+    A large image is never promoted to Figure 1 merely because it appears first.
+    Every returned item carries the source PDF hash, page, bounding boxes, and
+    extraction method needed by downstream provenance validation.
     """
-    if not _FITZ_OK or not pdf_bytes:
-        return False
+    pdf_validation = validate_pdf_bytes(pdf_bytes)
+    if not _FITZ_OK or not pdf_validation["valid"]:
+        return {}
     out_path = Path(out_path)
     try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        document = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception:
-        return False
-    CAP_PAT      = re.compile(r"(?i)^fig(?:ure)?\.?\s*1[\.\s\)\,\:]")
-    LEGENDS_PAT  = re.compile(r"(?i)^fig(?:ure)?\s*(legends?|captions?|titles?)\s*$")
+        return {}
 
-    for pn, pg in enumerate(doc):
-        pg_rect   = pg.rect
-        blk_dict  = pg.get_text("dict")["blocks"]
-        caption_rect: "fitz.Rect | None" = None
-        image_rects:  list = []
-        page_is_legends = False
+    caption_pattern = re.compile(
+        r"(?i)^fig(?:ure)?\.?\s*1(?:\s*[a-z])?[\.\s\)\,\:]"
+    )
+    non_main_figure_pattern = re.compile(
+        r"(?i)(?:supplementary|supplemental|extended\s+data|"
+        r"fig(?:ure)?\.?\s*1\s*(?:[-—:]?\s*figure\s+supplement|supplement|inset))"
+    )
+    legends_pattern = re.compile(
+        r"(?i)^fig(?:ure)?\s*(legends?|captions?|titles?)\s*$"
+    )
+    provenance = {
+        "source": "pdf_extraction",
+        "source_document_sha256": pdf_validation["sha256"],
+        "source_document_page_count": pdf_validation["page_count"],
+        "source_document_parser": pdf_validation["parser"],
+    }
 
-        for blk in blk_dict:
-            if blk["type"] == 0:   # text block
-                full = " ".join(
-                    sp["text"]
-                    for ln in blk.get("lines", [])
-                    for sp in ln.get("spans", [])
-                ).strip()
-                # Detect "Figure legends" / "Figure captions" heading pages
-                if LEGENDS_PAT.match(full):
-                    page_is_legends = True
-                if CAP_PAT.match(full) and caption_rect is None:
-                    caption_rect = fitz.Rect(blk["bbox"])
-            elif blk["type"] == 1:  # image block
-                r = fitz.Rect(blk["bbox"])
-                if r.width > 80 and r.height > 80:
-                    image_rects.append(r)
+    try:
+        for page_index, page in enumerate(document):
+            page_rect = page.rect
+            blocks = page.get_text("dict").get("blocks", [])
+            caption_rect = None
+            caption_text = ""
+            image_rects = []
+            page_is_legends = False
 
-        if caption_rect is None:
-            continue
+            for block in blocks:
+                if block.get("type") == 0:
+                    text = " ".join(
+                        span.get("text", "")
+                        for line in block.get("lines", [])
+                        for span in line.get("spans", [])
+                    ).strip()
+                    if legends_pattern.match(text):
+                        page_is_legends = True
+                    if (
+                        caption_pattern.match(text)
+                        and not non_main_figure_pattern.search(text)
+                        and caption_rect is None
+                    ):
+                        caption_rect = fitz.Rect(block["bbox"])
+                        caption_text = text
+                elif block.get("type") == 1:
+                    rect = fitz.Rect(block["bbox"])
+                    if rect.width > 80 and rect.height > 80:
+                        image_rects.append(rect)
 
-        # Images above caption (y1 ≤ caption top + 30pt overlap tolerance)
-        fig_rects = [r for r in image_rects
-                     if r.y1 <= caption_rect.y0 + 30 and r.y0 < caption_rect.y0]
+            if caption_rect is None:
+                continue
+            figure_rects = [
+                rect for rect in image_rects
+                if rect.y1 <= caption_rect.y0 + 30 and rect.y0 < caption_rect.y0
+            ]
+            method = "pymupdf_caption_crop"
+            if figure_rects:
+                figure_rect = figure_rects[0]
+                for rect in figure_rects[1:]:
+                    figure_rect |= rect
+                combined = figure_rect | caption_rect
+                crop_rect = fitz.Rect(
+                    max(0, combined.x0 - 8),
+                    max(0, combined.y0 - 8),
+                    min(page_rect.x1, combined.x1 + 8),
+                    min(page_rect.y1, combined.y1 + 50),
+                )
+            else:
+                figure_height = min(caption_rect.y0, 500)
+                if page_is_legends or figure_height < 200:
+                    continue
+                figure_rect = fitz.Rect(
+                    0,
+                    max(0, caption_rect.y0 - figure_height),
+                    page_rect.x1,
+                    caption_rect.y0,
+                )
+                crop_rect = figure_rect | caption_rect
+                method = "pymupdf_caption_vector_crop"
 
-        if fig_rects:
-            combined = fig_rects[0]
-            for r in fig_rects[1:]:
-                combined = combined | r
-            combined = combined | caption_rect
-            clip = fitz.Rect(
-                max(0,          combined.x0 - 8),
-                max(0,          combined.y0 - 8),
-                min(pg_rect.x1, combined.x1 + 8),
-                min(pg_rect.y1, combined.y1 + 50),
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(3.0, 3.0),
+                clip=crop_rect,
+                alpha=False,
             )
-            pix = pg.get_pixmap(matrix=fitz.Matrix(3.0, 3.0), clip=clip, alpha=False)
-            pix.save(str(out_path))
-            doc.close()
-            return True
+            pixmap.save(str(out_path))
+            return {
+                **provenance,
+                "path": str(out_path),
+                "caption": caption_text,
+                "label": "Figure 1",
+                "figure_index": 1,
+                "identity_status": "verified_figure_1",
+                "usable_as_evidence": True,
+                "page_number": page_index + 1,
+                "caption_bbox": _rect_values(caption_rect),
+                "figure_bbox": _rect_values(figure_rect),
+                "crop_bbox": _rect_values(crop_rect),
+                "extraction_method": method,
+            }
 
-        # Vector figure (no image blocks above caption): crop region above caption.
-        # Skip if this page is a dedicated "Figure legends" section (text-only,
-        # no actual figure above the caption) or if there's not enough space above
-        # the caption to hold a real figure.
-        fig_height = min(caption_rect.y0, 500)
-        if page_is_legends or fig_height < 200:
-            continue   # no real figure on this page — keep searching
+        if not allow_unverified:
+            return {}
 
-        clip = fitz.Rect(
-            max(0,          caption_rect.x0 - 20),
-            max(0,          caption_rect.y0 - fig_height),
-            min(pg_rect.x1, caption_rect.x1 + 20),
-            min(pg_rect.y1, caption_rect.y1 + 60),
+        # A large embedded image without a Figure 1 caption remains a candidate.
+        for page_index, page in enumerate(document):
+            for image_info in page.get_images(full=True):
+                try:
+                    extracted = document.extract_image(image_info[0])
+                    if (
+                        extracted.get("width", 0) < 500
+                        or extracted.get("height", 0) < 400
+                        or len(extracted.get("image", b"")) < 50_000
+                    ):
+                        continue
+                    rects = page.get_image_rects(image_info[0])
+                    if not rects:
+                        continue
+                    figure_rect = rects[0]
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    pixmap = page.get_pixmap(
+                        matrix=fitz.Matrix(3.0, 3.0),
+                        clip=figure_rect,
+                        alpha=False,
+                    )
+                    pixmap.save(str(out_path))
+                    return {
+                        **provenance,
+                        "path": str(out_path),
+                        "caption": "",
+                        "label": "Unverified PDF image candidate",
+                        "figure_index": None,
+                        "identity_status": "candidate_unverified",
+                        "usable_as_evidence": False,
+                        "page_number": page_index + 1,
+                        "caption_bbox": None,
+                        "figure_bbox": _rect_values(figure_rect),
+                        "crop_bbox": _rect_values(figure_rect),
+                        "extraction_method": "pymupdf_embedded_image_candidate",
+                    }
+                except Exception:
+                    continue
+        return {}
+    finally:
+        document.close()
+
+
+def extract_figure_candidate_from_pdf_path(
+    pdf_path: Path | str,
+    out_path: Path | str,
+    *,
+    allow_unverified: bool = True,
+) -> dict:
+    try:
+        return extract_figure_candidate_from_pdf_bytes(
+            Path(pdf_path).read_bytes(),
+            out_path,
+            allow_unverified=allow_unverified,
         )
-        pix = pg.get_pixmap(matrix=fitz.Matrix(3.0, 3.0), clip=clip, alpha=False)
-        pix.save(str(out_path))
-        doc.close()
-        return True
+    except OSError:
+        return {}
 
-    # Fallback: first large embedded bitmap (original resolution)
-    for pn, pg in enumerate(doc):
-        for img_info in pg.get_images(full=True):
-            try:
-                base = doc.extract_image(img_info[0])
-                raw  = base["image"]
-                w, h = base["width"], base["height"]
-                if w >= 500 and h >= 400 and len(raw) >= 50_000:
-                    out_path.write_bytes(raw)
-                    doc.close()
-                    return True
-            except Exception:
-                pass
 
-    doc.close()
-    return False
+def extract_fig1_from_pdf_bytes(pdf_bytes: bytes, out_path: Path | str) -> bool:
+    """Compatibility API: save and accept only caption-verified Figure 1."""
+    item = extract_figure_candidate_from_pdf_bytes(
+        pdf_bytes,
+        out_path,
+        allow_unverified=False,
+    )
+    return bool(item.get("usable_as_evidence"))
+
 
 def extract_fig1_from_pdf_path(pdf_path: Path | str, out_path: Path | str) -> bool:
-    """Convenience wrapper that reads a PDF file then calls extract_fig1_from_pdf_bytes."""
-    try:
-        data = Path(pdf_path).read_bytes()
-        return extract_fig1_from_pdf_bytes(data, out_path)
-    except Exception:
-        return False
+    """Compatibility wrapper for caption-verified Figure 1 extraction."""
+    item = extract_figure_candidate_from_pdf_path(
+        pdf_path,
+        out_path,
+        allow_unverified=False,
+    )
+    return bool(item.get("usable_as_evidence"))
+
 
 def _extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
     if _FITZ_OK:
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            text = "\n".join(pg.get_text() for pg in doc)
+            text = "\n".join(page.get_text() for page in doc)
             doc.close()
             if text.strip():
                 return text
@@ -145,7 +241,7 @@ def _extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
     if _PYPDF_OK:
         try:
             reader = _pypdf.PdfReader(io.BytesIO(pdf_bytes))
-            return "\n".join(pg.extract_text() or "" for pg in reader.pages)
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
         except Exception:
             pass
     return ""

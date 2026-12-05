@@ -1,19 +1,20 @@
-# Shared Daily Paper Bio Files
+[简体中文](../README.zh-CN.md)
 
-This directory contains shared configuration and helper modules used by the Daily Paper Bio Codex skills.
+# Shared Daily Paper Bio files
 
-For installation, configuration, and usage instructions, see:
+Configuration and helper modules used by the Daily Paper Bio skills, for
+both the Grok Bot skills in the repository root and the Codex skill texts
+under `codex/`.
 
-- 中文: [../README.md](../README.md)
-- English: [../README.en.md](../README.en.md)
+See the main [README](../README.md) for install, configuration, and usage.
 
 Important files:
 
 - `user-config.json`: public, editable main configuration template.
-- `user-config.local.json.example`: copy this to `user-config.local.json` for private API keys.
-- `user-config.local.json`: local private override file; ignored by git.
-- `cas_quartiles.py`: CAS journal quartile lookup helper.
-- `data/cas_quartiles_2025.xlsx`: redistributable CAS quartile workbook used by the optional PubMed quartile filter.
+- `user-config.local.json.example`: copy to `user-config.local.json` for private API keys and machine-specific paths.
+- `user-config.local.json`: local private override; ignored by git.
+- `cas_quartiles.py` and `data/cas_quartiles_2025.xlsx`: optional CAS journal quartile filter.
 - `generate_paper_mocs.py` / `generate_concept_mocs.py`: Obsidian MOC refresh helpers.
+- `workflow_state.py`, `audit_challenge.py`, `independent_audit.py`: run-scoped manifests, frozen audits, and one-time audit tokens.
 
-Do not commit real API keys, cookies, or personal machine paths.
+Do not commit real API keys, cookies, personal machine paths, emails, or IP addresses.

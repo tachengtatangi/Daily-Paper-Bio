@@ -3,8 +3,38 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from publisher_rules import expand_publisher_image_sources
+
+
+def downloaded_figure_record(path: Path | str, source_url: str, **fields) -> dict:
+    """Record downloaded bytes without persisting expiring URL credentials."""
+    from workflow_state import atomic_write_json, sha256_file
+
+    target = Path(path).resolve()
+    parsed = urlsplit(str(source_url).strip())
+    if not target.is_file() or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("downloaded figure requires a local file and HTTP source")
+    safe_url = urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+    content_hash = sha256_file(target)
+    receipt_path = target.with_name(f"{target.name}.acquisition.json")
+    atomic_write_json(receipt_path, {
+        "schema_version": 1,
+        "acquisition_method": "http_download",
+        "source_url": safe_url,
+        "local_path": str(target),
+        "content_sha256": content_hash,
+        "size": target.stat().st_size,
+    })
+    return {
+        **fields,
+        "path": str(target),
+        "source_url": safe_url,
+        "content_sha256": content_hash,
+        "acquisition_receipt_path": str(receipt_path.resolve()),
+    }
 
 def _html_attr_map(tag_text: str) -> dict:
     from html import unescape
@@ -66,7 +96,7 @@ def _score_html_figure_candidate(item: dict) -> int:
     score = 0
     if item.get("source") in {"figure", "dom_figure", "dom_view_large"}:
         score += 20
-    if re.search(r"(?:^|[-_/])(?:fig(?:ure)?[-_]?0?1|f0?1|gr1)(?:\.|[-_/]|$)", src_hay):
+    if re.search(r"(?:^|[-_/])(?:fig(?:ure)?[-_]?0*1|f0*1|gr0*1)(?:\.|[-_/]|$)", src_hay):
         score += 220
     elif re.search(r"[A-Za-z0-9]+f0?1\.(?:jpe?g|png|webp|gif)", src_hay):
         score += 180
@@ -85,6 +115,28 @@ def _score_html_figure_candidate(item: dict) -> int:
     if any(token in hay for token in ("logo", "spinner", "icon", "avatar", "advert")):
         score -= 200
     return score
+
+
+def _is_explicit_html_figure_one_candidate(item: dict) -> bool:
+    """Require publisher text/URL identity; DOM order alone is never enough."""
+    sources = " ".join(_figure_source_candidates(item))
+    labels = " ".join(str(item.get(key, "") or "") for key in ("caption", "alt"))
+    hay = f"{sources} {labels}"
+    if re.search(
+        r"(?i)\b(?:supplementary|supplemental|extended\s+data)\s+fig(?:ure)?\b|"
+        r"\bfig(?:ure)?\s*[-_.:]?\s*0*1\s*(?:[-—:]?\s*figure\s+supplement|supplement|inset)\b|"
+        r"graphical\s+abstract|(?:^|[-_/])ga1(?:\.|[-_/]|$)",
+        hay,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"(?i)(?:^|[-_/])(?:fig(?:ure)?[-_]?0*1|f0*1|gr0*1)(?:\.|[-_/]|$)|"
+            r"[A-Za-z0-9]+f0*1\.(?:jpe?g|png|webp|gif)|"
+            r"\bfig(?:ure)?\.?\s*1\b",
+            hay,
+        )
+    ) and _score_html_figure_candidate(item) >= 120
 
 def _image_urls_from_html(html: str, base_url: str) -> list[str]:
     urls: list[str] = []

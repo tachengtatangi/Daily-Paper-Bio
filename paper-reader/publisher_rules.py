@@ -8,7 +8,7 @@ F12-derived patterns can be reviewed and updated in one place.
 from __future__ import annotations
 
 import re
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 
 # Article-page domains that should share a persistent browser profile and URL
@@ -87,6 +87,12 @@ PDF_DOMAINS = [
 
 
 PUBLISHER_ASSET_RULES: dict[str, dict[str, object]] = {
+    "plos": {
+        "hosts": ["journals.plos.org"],
+        "fig1": "article/figure/image?id=<DOI>.g001&size=large (PNG); inline is a thumbnail.",
+        "pdf": "citation_pdf_url points to article/file?id=<DOI>&type=printable.",
+        "notes": "Resolve relative links against the final article URL after DOI redirection.",
+    },
     "wiley": {
         "hosts": ["onlinelibrary.wiley.com"],
         "fig1": "cms/asset/.../<article>-fig-0001-m.jpg; high-res usually drops the -m suffix.",
@@ -179,6 +185,12 @@ def expand_publisher_image_sources(src: str) -> list[str]:
         upgraded_path = re.sub(r"/m_([^/]+\.(?:jpe?g|png|webp|gif))$", r"/\1", path, flags=re.I)
         if upgraded_path != path:
             add(parsed._replace(path=upgraded_path).geturl())
+
+    if parsed.hostname == "journals.plos.org" and path.endswith("/article/figure/image"):
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if query.get("id") and query.get("size") in {"inline", "medium"}:
+            query["size"] = "large"
+            add(parsed._replace(query=urlencode(query), fragment="").geturl())
 
     add(src)
     return sources

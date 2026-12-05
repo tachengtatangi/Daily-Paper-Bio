@@ -37,11 +37,7 @@ pdfimages -png /tmp/paper.pdf {笔记所在目录}/assets/{方法名}_fig
 
 ## 选择性本地化（解决外链不可达）
 
-arXiv 外链在某些网络环境下不稳定。此逻辑仅保留为 legacy arXiv 工作流的手动排查入口：
-
-```bash
-python3 ../daily-papers/legacy/download_note_images.py "{笔记路径}"
-```
+旧 arXiv 图片回填脚本已移除。当前流程只接受取证阶段登记并通过哈希、身份和来源校验的 Figure 1；不要在发布后通过解析 Markdown 追加未知来源图片。
 
 脚本行为：
 - 并发检查所有外链图片的 HTTP 可达性（10s 超时）

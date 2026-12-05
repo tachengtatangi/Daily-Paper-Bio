@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "concepts": [],
+  "operational_terms": [
+    "paper-note",
+    "paper-reader",
+    "standard",
+    "quick",
+    "critical",
+    "pubmed",
+    "biorxiv",
+    "auto-generated",
+    "daily-papers"
+  ]
+}

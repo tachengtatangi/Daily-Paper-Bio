@@ -1,124 +1,172 @@
 ---
 name: daily-papers-notes
-description: |
-  论文笔记流程的第 3 步。只为“必读”论文生成完整笔记，回填笔记链接，并按配置刷新 MOC。
+description: >-
+  Step 3 of the Daily Paper Bio pipeline. Consume unfinished must-read
+  obligations in a run manifest, fetch PDF/figures, build a MinerU sectioned
+  evidence pack, and write recoverable deep notes. Use for "write must-read
+  notes", "resume failed notes", or the notes stage of daily-papers.
 ---
 
-# Daily Papers Notes
+# Daily Papers Notes (Grok Bot)
 
-这是 3 步流水线的第 3 步。职责边界要清晰：notes 负责必读笔记、回填和索引，不负责抓取或点评。
+Consume only the note obligations in `RUN_DIR/run-manifest.json`. Never
+parse "must-read" out of the recommendation Markdown.
 
-## 前置检查
+Run every command from `REPO_ROOT`.
 
-先确认：
+## 1. Prepare evidence jobs
 
-- 当日推荐文件存在
-- `paper-reader` 可用
-
-如果推荐文件不存在，停止并提示先跑 `daily-papers-review`。
-
-### 浏览器（用于绕过 Cloudflare 等验证）
-
-**默认（无需额外配置）**：脚本自动使用 patchright `launch_persistent_context`，为每个出版商创建独立的持久化 profile（存于系统临时目录，如 `pdf_fetcher_pw_science_org/`）。持久化 cookie 可减少重复验证，但显式 CAPTCHA、Turnstile 复选框或 “Are you a robot?” 仍需要人工处理；无人值守任务必须报告并回退，不能假定自动通过。
-
-**可选（如需机构订阅 cookies）**：设置 `PAPER_READER_CDP_URL` 指向已登录机构账户的 Chrome 实例：
-
-```powershell
-# 先以 remote-debugging 模式启动 Chrome（需关闭现有 Chrome 实例）
-Start-Process "chrome.exe" -ArgumentList "--remote-debugging-port=9222","--restore-last-session"
-$env:PAPER_READER_CDP_URL = "http://localhost:9222"
+```bash
+python3 daily-papers/run_pipeline.py notes-prepare "{RUN_DIR}"
 ```
 
-这样脚本会复用已登录的机构 cookies 尝试访问付费论文全文。
+For each obligation, actually try the publisher, PMC, and preprint paths
+already on the record. Do not assume "no access" from a DOI prefix.
+Default per-paper evidence timeout is 2400 seconds, which is enough for
+a full MinerU run.
 
-## 读取配置
+On success, each paper lives at:
 
-需要拿到：
-
-- `VAULT_PATH`
-- `NOTES_PATH`
-- `DAILY_PAPERS_PATH`
-- `AUTO_REFRESH_INDEXES`
-- `GIT_COMMIT_ENABLED`
-- `GIT_PUSH_ENABLED`
-
-## 执行顺序
-
-1. 读取当日推荐文件，只筛出 `必读` 论文。
-2. 对每篇必读论文运行：
-
-```powershell
-python ..\paper-reader\run_reader.py "{PUBMED_URL_OR_DOI}" --mode standard --prefer-visible-browser
+```text
+RUN_DIR/notes/<paper-id>/
+  job.json
+  evidence-seal.json
+  source-manifest.json
+  INSTRUCTIONS.md
+  record.json
+  evidence/
+    abstract.txt
+    full-text.md
+    original-mineru.md
+    metadata-source.json
+    library-concepts.json
+    section-index.json
+    figures.json
+    sections/*.md
+  published/             # validated, content-addressed note artifact
+  note-draft.json        # written incrementally by the authoring pass
 ```
 
-> `--prefer-visible-browser` 优先通过 patchright / 浏览器路径尝试获取出版社全文与 PDF。要稳定继承正在使用中的机构 cookies，先用 remote-debugging 启动 Chrome 并设置 `PAPER_READER_CDP_URL`；如果默认 Chrome profile 正在运行且没有 CDP，脚本会退到无 cookies 的临时 profile，并在笔记 Metadata 的 `Cookie source` 中标出。只有在无浏览器、CI 或明确只想跑 PMC/API 摘要模式时，才临时加 `--no-playwright`。
+Keep MinerU Markdown intact in `full-text.md` — no flattening and no
+silent truncation. `section-index.json` assigns `section:NNN` IDs;
+figures use `figure:N`.
 
-3. 如果已有旧笔记但内容明显不完整，不要直接删除；先重命名为 `*.bak-YYYYMMDD-HHMMSS.md`，再重生成。
-4. 运行回填：
+`abstract.txt` is the frozen abstract from the submitted review. Abstract
+tier judgments use that same text. Re-fetched abstracts stay in
+`record.json` and `metadata-source.json` under `abstract_acquisition`.
+A legal difference between sources must not replace the frozen evidence
+or block a note that already has real full text.
 
-```powershell
-python ..\daily-papers\backfill_links.py --date YYYY-MM-DD
+Evidence tiers:
+
+- `full_text`: a valid PDF *and* MinerU Markdown, with enough body text
+  that is distinct from the abstract and has recognizable sections.
+- `abstract`: a usable abstract but no verified full text.
+- `metadata`: title/identifiers only.
+- `blocked`: access or extraction failed, and there is no usable abstract.
+
+A PDF file on disk is not by itself a full-text success. Text from
+pypdf, PyMuPDF, or pdftotext cannot qualify as `full_text`. If MinerU
+fails, drop to abstract/metadata and keep the diagnostics.
+`metadata` / `blocked` jobs must not publish a fake note; keep a
+resumable job and the reason.
+
+## 2. Author pass: write the draft in sections
+
+Read `INSTRUCTIONS.md`, the source manifest, sectioned full text, and
+figure evidence. Set `author_id` to the UUID of this authoring pass.
+Write incrementally to `note-draft.json` in the order `overview`,
+`study`, `findings`, `judgment`, `connections`. A later failure must not
+delete sections that already landed.
+
+Hard requirements:
+
+- `claim_evidence` must cover every reader-facing scientific field,
+  including the reading reason, each finding, follow-up questions, and
+  reusable notes. Each item only needs `field` / `claim_type` /
+  `anchors`, with exact source spans. Do not invent author self-audit
+  fields such as hash, verdict, grounding_terms, or
+  `unsupported_factual_additions`.
+- Paraphrase accurately in natural Chinese (or English if the vault or
+  routine is English). Do not add unsupported facts, or upgrade claims
+  into causal, clinical, efficacy, safety, or universality judgments.
+- Each main finding needs a `claim_type` and a citation to `abstract`,
+  `section:NNN`, or a verified `figure:N`.
+- Text evidence needs a verbatim quote, not just a section number.
+- A full-text note needs at least one finding that cites a section or
+  figure, not only the abstract.
+- Methods, samples, species, genes, statistics, and causal language must
+  come from the evidence.
+- Only a decodable, clearly identified, provenance-traced Figure 1
+  counts as evidence. When it exists, record what is visible, the
+  interpretation, and which finding it supports; that finding must cite
+  the same figure evidence.
+- Scientific limitations discuss the paper itself; access problems go
+  under evidence boundaries.
+- Library concepts come only from the job allowlist; write `[]` when it
+  is empty.
+
+## 3. Audit pass
+
+After the draft is complete, start a distinct audit identity (preferred:
+a fresh subagent that only receives frozen audit materials). Generate or
+reuse that auditor's UUID — it must differ from `author_id` — then:
+
+```bash
+python3 daily-papers/run_pipeline.py note-audit-prepare "{RUN_DIR}" "{paper_id}" --auditor-id "{AUDITOR_UUID}"
 ```
 
-5. 如果 `AUTO_REFRESH_INDEXES=true`，刷新：
+The command freezes the normalized draft and returns a one-time
+`audit_token`, plus the content-addressed frozen draft, audit job,
+challenge, and `audit_path`. The audit pass must not edit the draft or
+the frozen copy. It only writes `independent-audit.json`, checking the
+full claim rather than a shared word, including bibliography, Library
+concepts, Figure 1 observations, and figure-to-finding links.
 
-```powershell
-python ..\_shared\generate_paper_mocs.py
-python ..\_shared\generate_concept_mocs.py
+Each audit field needs only `field` / `verdict` / `evidence_refs` /
+`reason`, using refs allowed for that field. Copy whole-draft hash,
+evidence hash, and token from the command output; do not hand-compute
+per-field hashes or recopy long quotes. An unsupported claim must mark
+that field `unsupported` and the overall `verdict` `fail`.
+
+Missing challenge, missing audit, a failed audit, new facts, missing
+fields, or stale hashes cannot be published.
+
+## 4. Validate and publish
+
+```bash
+python3 daily-papers/run_pipeline.py note-finalize "{RUN_DIR}" "{paper_id}"
 ```
 
-> MinerU 中间文件由 `paper-reader` 在每篇笔记成功写入后自动清理；正常 notes 流程不需要额外调用清理脚本。`cleanup_runtime_artifacts.py` 仅用于手动清理历史缓存。
+A validation failure marks the job `qa_failed` and keeps the draft. Fix
+the failed fields and rerun. On success:
 
-## 质量要求
+- the run first commits validation, a content-addressed note artifact, and the obligation;
+- then it mirrors the note into Obsidian, backing up changed older files as `.bak-YYYYMMDD-HHMMSS.md`;
+- the manifest records the mirror artifact separately;
+- a cited Figure 1 is copied as a content-hashed Obsidian asset and becomes a parent of the note artifact;
+- if the in-run artifact landed but the Obsidian mirror failed, the obligation stays `publishing`; rerunning the same finalize only copies the already registered bytes;
+- a stale review parent hash on the job cannot be published.
 
-每篇必读笔记生成后至少检查：
+Reading order of the published note: one-sentence conclusion → why it is
+worth reading → question/design → findings and evidence → Figure 1 →
+scientific judgment → Library connections → sources and acquisition
+metadata.
 
-- 文件不是空壳
-- 有摘要/背景
-- 有方法或结果部分
+## 5. Closeout
 
-不满足时重新生成。
+After the must-read notes that can be finished in this run are
+published, run closeout so completed notes are backfilled and history
+and MOCs update. Unfinished jobs remain, and the run stays
+`awaiting_notes`. `blocked_access`, `human_action_required`, and
+`failed` must appear in the final summary, are not successes, and must
+not be swallowed by history dedup.
 
-## Git 提交（按配置执行）
-
-所有必读笔记写入、backfill 完成、MOC 刷新后，如果 `GIT_COMMIT_ENABLED=true`：
-
-```powershell
-cd "{VAULT_PATH}"
-git add "PaperNotes\" "DailyPapers\YYYY-MM-DD-论文推荐.md"
-git commit -m "notes YYYY-MM-DD: N篇必读笔记写入"
+```bash
+python3 daily-papers/run_pipeline.py closeout "{RUN_DIR}"
 ```
 
-如果 `GIT_PUSH_ENABLED=true`，追加执行：
-
-```powershell
-git push
-```
-
-git 操作失败时只打印警告，不中断流程（笔记已写入）。
-
-## 约束
-
-- 只为 `必读` 生成笔记
-- 回填脚本也只能给 `必读` 条目插入或替换笔记链接
-- 不手写简化版笔记替代 `paper-reader`
-- 不生成推荐评论
-
-## HARD GUARDRAILS: must-read note quality
-
-For every must-read note generated by `paper-reader`, verify the final Markdown before considering notes complete:
-
-- It must not contain `?????`, `TODO_AGENT`, `?????`, or equivalent placeholder text.
-- `Paper Topic`, `One-Sentence Summary`, `Research Question`, `Main Findings`, and `Core Methods` must contain paper-specific content, not a title echo or generic acquisition-pipeline wording.
-- If an existing note is incomplete, back it up before regeneration. Backup notes may remain on disk, but MOC generation must ignore `.bak-` files.
-- After regeneration, run `backfill_links.py --date YYYY-MM-DD` and refresh Paper/Concept MOCs.
-
-## HARD GUARDRAILS: must-read PDF/Fig verification
-
-- For each must-read note, verify frontmatter after `paper-reader` finishes. At least one of `downloaded_pdf`, `pdf_path`, or `local_pdf` should point to an existing local PDF for known downloadable publisher DOI prefixes including `10.1111/`, `10.1002/`, `10.1186/`, and `10.1007/`.
-- Validate the local PDF by reading its first bytes; it must start with `%PDF`. Do not count a web-text-only note as complete for those DOI prefixes unless a retry with the DOI input also fails.
-- When a local PDF exists and MinerU is enabled, require a retained non-empty MinerU Markdown file and a final note whose `summary_mode` identifies MinerU. `pypdf` is only for PDF structure/page validation or the last text-extraction fallback; it must not be reported as the primary full-text engine when MinerU succeeded.
-- If MinerU times out or fails after the configured timeout (default 900 seconds), report the actual fallback engine and evidence level explicitly. Do not label a fallback-generated note as MinerU/full-text success.
-- If a PubMed URL note has empty PDF fields and a DOI is present, rerun `paper-reader` once with the DOI as the source, then re-check the note.
-- Verify any embedded figure path exists. Publisher image files are preferred; PDF-extracted Figure 1 is acceptable as fallback. HTML screenshots are not acceptable as figure success.
-- Report PDF/Fig failures explicitly in the final automation summary and memory instead of silently marking notes complete.
+Raw MinerU Markdown and `mineru-provenance.json` are kept so later runs
+can reuse work by PDF/Markdown SHA-256. After a successful note, only
+regenerable images/JSON/PDF copies bound by the evidence seal are
+cleaned up.

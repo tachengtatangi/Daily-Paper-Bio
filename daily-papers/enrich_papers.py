@@ -23,12 +23,14 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import argparse
 import html as html_lib
 import json
 import re
 import sys
 from collections import Counter
 from pathlib import Path
+from urllib.request import Request, urlopen
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -39,6 +41,7 @@ if str(_SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(_SHARED_DIR))
 
 from user_config import temp_file_path, sources_config
+from workflow_state import atomic_write_text
 
 from pipeline_guard import PipelineGuardError, require_top30_ready
 
@@ -101,6 +104,25 @@ INST_KEYWORDS = [
 # HTTP helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
+async def _communicate_or_kill(proc, timeout: int) -> bytes:
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return stdout or b""
+    except BaseException:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=3))
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await asyncio.shield(proc.wait())
+        raise
+
 async def curl_fetch(url: str, sem: asyncio.Semaphore,
                      timeout: int = CURL_TIMEOUT,
                      retries: int = MAX_RETRIES) -> str:
@@ -115,9 +137,7 @@ async def curl_fetch(url: str, sem: asyncio.Semaphore,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                stdout, _ = await asyncio.wait_for(
-                    proc.communicate(), timeout=ASYNCIO_TIMEOUT
-                )
+                stdout = await _communicate_or_kill(proc, ASYNCIO_TIMEOUT)
                 content = stdout.decode("utf-8", errors="replace") if stdout else ""
                 if content and len(content) > 200:
                     return content
@@ -352,20 +372,17 @@ async def _elsevier_enrich(doi: str, api_key: str,
     Returns an empty dict on any failure (graceful fallback).
     """
     url = f"https://api.elsevier.com/content/abstract/doi/{doi}"
+    def _request() -> str:
+        request = Request(
+            url,
+            headers={"X-ELS-APIKey": api_key, "Accept": "application/json"},
+        )
+        with urlopen(request, timeout=CURL_TIMEOUT) as response:
+            return response.read().decode("utf-8", errors="replace")
+
     async with sem:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "curl", "-sL", "--max-time", str(CURL_TIMEOUT),
-                "-H", f"X-ELS-APIKey: {api_key}",
-                "-H", "Accept: application/json",
-                url,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=ASYNCIO_TIMEOUT
-            )
-            raw = stdout.decode("utf-8", errors="replace") if stdout else ""
+            raw = await asyncio.wait_for(asyncio.to_thread(_request), timeout=ASYNCIO_TIMEOUT)
         except Exception as e:
             print(f"  [elsevier] {doi}: {e}", file=sys.stderr)
             return {}
@@ -480,7 +497,9 @@ def _abs_html_url(paper: dict) -> str:
 # Lightweight abstract-only fallback (no network needed)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _enrich_from_abstract(paper: dict) -> dict:
+def _enrich_from_abstract(
+    paper: dict, *, status: str = "abstract_only", reason: str = "no_fulltext_route"
+) -> dict:
     """Derive enrichment fields purely from title + abstract text (no network)."""
     text = f"{paper.get('title', '')} {paper.get('abstract', '')}"
     result = dict(paper)
@@ -493,6 +512,8 @@ def _enrich_from_abstract(paper: dict) -> dict:
     result["method_summary"]  = ""
     result.setdefault("keywords", paper.get("keywords", []))
     result.setdefault("journal", paper.get("journal", paper.get("category", "")))
+    result["enrichment_status"] = status
+    result["enrichment_reason"] = reason
     return result
 
 
@@ -530,12 +551,14 @@ async def enrich_one(paper: dict, sem: asyncio.Semaphore,
                 result["method_names"]   = _method_names_from_text(text, title)
                 result["method_summary"] = ""
                 result.setdefault("keywords", paper.get("keywords", []))
+                result["enrichment_status"] = "complete"
+                result["enrichment_reason"] = "elsevier_api"
                 print(f"  [elsevier] enriched {doi}", file=sys.stderr)
                 return result
         except Exception as e:
             print(f"  [elsevier] {paper.get('id', '')} error: {e}", file=sys.stderr)
         # Elsevier API failed — fall through to abstract-only
-        return _enrich_from_abstract(paper)
+        return _enrich_from_abstract(paper, status="degraded", reason="elsevier_api_failed")
 
     # ── HTML branch (PMC / bioRxiv / EuropePMC) ───────────────────────────────
     html_url = _abs_html_url(paper)
@@ -560,11 +583,11 @@ async def enrich_one(paper: dict, sem: asyncio.Semaphore,
                 result["affiliations"] = ", ".join(html_affiliations)
         else:
             # HTML fetch failed — abstract-only
-            return _enrich_from_abstract(paper)
+            return _enrich_from_abstract(paper, status="degraded", reason="html_fetch_failed")
 
     except Exception as e:
         print(f"  [enrich] {paper.get('id', '')} error: {e}", file=sys.stderr)
-        return _enrich_from_abstract(paper)
+        return _enrich_from_abstract(paper, status="degraded", reason=f"html_exception:{e.__class__.__name__}")
 
     # Ensure keys exist
     result.setdefault("figure_url", "")
@@ -576,6 +599,8 @@ async def enrich_one(paper: dict, sem: asyncio.Semaphore,
     result.setdefault("method_summary", "")
     result.setdefault("keywords", paper.get("keywords", []))
     result.setdefault("journal", paper.get("journal", paper.get("category", "")))
+    result["enrichment_status"] = "complete"
+    result["enrichment_reason"] = "html"
     return result
 
 
@@ -596,7 +621,9 @@ async def enrich_all(papers: list[dict],
             results[idx] = await enrich_one(paper, sem, elsevier_api_key)
         except Exception as e:
             print(f"  [enrich] paper #{idx} failed: {e}", file=sys.stderr)
-            results[idx] = _enrich_from_abstract(paper)
+            results[idx] = _enrich_from_abstract(
+                paper, status="degraded", reason=f"worker_exception:{e.__class__.__name__}"
+            )
         done += 1
         if done % 5 == 0 or done == total:
             print(f"  [enrich] {done}/{total} done", file=sys.stderr)
@@ -628,8 +655,7 @@ def enrich_paper(paper: dict) -> dict:
 
 def _write_output(data: str, output_path: str | None) -> None:
     if output_path:
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(data)
+        atomic_write_text(output_path, data)
         print(f"[enrich_papers] Written to {output_path}", file=sys.stderr)
     else:
         sys.stdout.write(data)
@@ -637,14 +663,13 @@ def _write_output(data: str, output_path: str | None) -> None:
 
 
 def main() -> None:
-    output_path = None
-    input_path  = None
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input_json", nargs="?")
+    parser.add_argument("output_json", nargs="?")
+    args = parser.parse_args()
+    output_path = args.output_json
+    input_path = args.input_json
     auto_input = False
-
-    if len(sys.argv) >= 2 and sys.argv[1].endswith(".json"):
-        input_path = sys.argv[1]
-    if len(sys.argv) >= 3 and sys.argv[2].endswith(".json"):
-        output_path = sys.argv[2]
 
     # Auto-detect from temp dir (Windows/Linux compatible)
     if not input_path:
